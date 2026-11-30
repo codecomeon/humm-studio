@@ -1483,6 +1483,11 @@ function finishRec(){
     n.dur = Math.max(0.05, Math.min(n.dur, maxBeats - n.start));
   });
   state.melody = quantizeMelody(notes, state.grid);
+  // 量化可能把音推到 32 拍之外，回收一下，否则小节数会跳档
+  state.melody = state.melody.map(n=>{
+    const start = Math.min(n.start, 31.9);
+    return {midi:n.midi, start, dur:Math.max(0.08, Math.min(n.dur, 32-start))};
+  });
   state.melody = foldOctaves(state.melody);
   state.key = state.keyOverride ? state.keyOverride : detectKey(state.melody);
   state.bpm = rec.bpm;
