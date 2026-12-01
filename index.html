@@ -173,11 +173,20 @@ select:focus{border-color:rgba(255,180,92,.5)}
 /* ---------- roll ---------- */
 .roll-wrap{position:relative;flex:1;min-height:240px;border-radius:12px;border:1px solid rgba(255,255,255,.07);
   background:linear-gradient(180deg,rgba(0,0,0,.35),rgba(0,0,0,.15));overflow:hidden}
-#rollCanvas{position:absolute;inset:0;width:100%;height:100%}
+#rollCanvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+body.editing #rollCanvas{cursor:crosshair}
+.legend .edit-tip{display:none;color:var(--amber);white-space:nowrap}
+body.editing .legend .edit-tip{display:inline}
 .empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;
   text-align:center;color:var(--dim2);pointer-events:none;transition:opacity .3s}
 .empty b{font-family:var(--serif);font-size:16px;font-weight:500;letter-spacing:.12em;color:#9b95a8}
 .empty span{font-size:11px;letter-spacing:.04em}
+.note-edit{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:7px 8px 0;font-size:11px;color:var(--dim)}
+.note-edit[hidden]{display:none}
+.note-edit b{color:var(--amber);font-family:var(--mono);font-weight:600;margin-right:2px}
+.note-edit button{font-family:inherit;font-size:11px;color:var(--text);background:rgba(255,255,255,.05);border:1px solid var(--line);border-radius:7px;padding:4px 8px;cursor:pointer}
+.note-edit button:hover{background:rgba(255,180,92,.14);border-color:rgba(255,180,92,.4)}
+.note-edit .ne-del{margin-left:auto;color:var(--coral)}
 .legend{display:flex;gap:16px;align-items:center;flex:none;padding:0 4px;font-size:10px;color:var(--dim2);font-family:var(--mono);letter-spacing:.06em;flex-wrap:nowrap;white-space:nowrap}
 .legend>span{white-space:nowrap}
 .legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:middle}
@@ -354,8 +363,8 @@ footer #fileHint.warn{color:#ffb08a}
         <h3>怎么用 <span>HOW IT WORKS</span></h3>
         <ol>
           <li><b>1</b><span>点「开始」哼一段旋律，四拍预备后录 <i>8 小节</i>；也可切「键盘」弹奏</span></li>
-          <li><b>2</b><span>选<i>风格</i>和<i>乐器</i>，自动补上和弦、贝斯与鼓</span></li>
-          <li><b>3</b><span>点「换个走向」换一版，满意后导出 <i>WAV / MIDI</i></span></li>
+          <li><b>2</b><span>选<i>风格</i>和<i>乐器</i>，自动补上和弦、贝斯与鼓；点铅笔可逐个音改音高/长短</span></li>
+          <li><b>3</b><span>点「换个走向」换一版，满意后导出 <i>WAV / MIDI</i>（含原声）</span></li>
         </ol>
       </div>
     </section>
@@ -372,6 +381,9 @@ footer #fileHint.warn{color:#ffb08a}
           <button id="stopBtn" class="tbtn" title="停止 (Esc)">
             <svg viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1.4"/></svg>
           </button>
+          <button id="editBtn" class="tbtn" title="编辑音符 (E)">
+            <svg viewBox="0 0 16 16"><path d="M11.6 1.9 14.1 4.4 5.7 12.8 2.5 13.5l.7-3.2zM2.2 14.6l2.6-.6-2-2z"/></svg>
+          </button>
           <button id="loopBtn" class="tbtn on" title="循环">
             <svg viewBox="0 0 16 16"><path d="M3.2 5.2A5.2 5.2 0 0 1 13 6.4V4.6h1.4v4.1H10V7.3h1.9A3.8 3.8 0 0 0 4.4 6l-1.2-.8zM12.8 10.8A5.2 5.2 0 0 1 3 9.6v1.8H1.6V7.3H6v1.4H4.1A3.8 3.8 0 0 0 11.6 10l1.2.8z"/></svg>
           </button>
@@ -381,11 +393,20 @@ footer #fileHint.warn{color:#ffb08a}
         <canvas id="rollCanvas"></canvas>
         <div class="empty" id="emptyState"><b>还没有旋律</b><span>哼一段，或点「示例」直接听效果</span></div>
       </div>
+      <div class="note-edit" id="noteEdit" hidden>
+        <b id="neName">—</b>
+        <button data-ne="pitchDown">音高 −</button>
+        <button data-ne="pitchUp">音高 +</button>
+        <button data-ne="durDown">长短 −</button>
+        <button data-ne="durUp">长短 +</button>
+        <button data-ne="del" class="ne-del">删除</button>
+      </div>
       <div class="legend">
         <span class="l-mel"><i></i>旋律</span>
         <span class="l-chd"><i></i>和弦</span>
         <span class="l-bass"><i></i>贝斯</span>
         <span class="l-drum"><i></i>鼓组</span>
+        <span class="edit-tip">拖动音符改音高 / 拖右端改长短</span>
         <span class="spacer"></span>
         <span><kbd>空格</kbd>录音 <kbd>Enter</kbd>播放 <kbd>Esc</kbd>停止</span>
       </div>
@@ -1006,6 +1027,7 @@ const state = {
   style:'rnb', inst:null,
   bassOn:true, drumsOn:true, vocalOn:true, loop:true,
   voice:null, voiceOn:true,
+  editMode:false, selNote:-1,
   progIndex:0, userPickedInst:false,
   recording:false, countIn:false,
   keyOctave:0
@@ -1246,7 +1268,109 @@ function setVoice(v){
   state.voice = v;
   state.voiceOn = true;
   state.vocalOn = false;   // 有原声时默认关掉合成人声，避免两条旋律打架
+  tagVoiceSources();
   renderAll();
+}
+
+// 给每个旋律音记下它在原始录音里的取样位置，之后改音高/长短都从这里重新取
+function tagVoiceSources(){
+  const v = state.voice; if(!v) return;
+  const spb0 = 60/(v.bpm || state.bpm);
+  state.melody.forEach(n=>{
+    if(typeof n.srcStart !== 'number'){
+      n.srcStart = (v.offset || 0) + n.start*spb0;
+      n.srcDur = Math.max(0.06, n.dur*spb0);
+      n.srcMidi = n.midi;
+      n.srcBeat = n.start;
+    }
+  });
+}
+
+let voiceRenderTimer = 0, voiceRenderToken = 0;
+function scheduleVoiceRender(){
+  if(!state.voice) return;
+  clearTimeout(voiceRenderTimer);
+  voiceRenderTimer = setTimeout(()=>{ renderVoiceProcessed(); }, 150);
+}
+
+function resampleLinear(x, ratio){
+  const n = Math.max(2, Math.floor(x.length/ratio));
+  const y = new Float32Array(n);
+  for(let i=0;i<n;i++){
+    const p = i*ratio, i0 = p|0, f = p-i0;
+    y[i] = (x[i0]||0)*(1-f) + (x[i0+1]||0)*f;
+  }
+  return y;
+}
+
+function stretchTo(x, outLen, sr){
+  const n = Math.max(2, outLen|0);
+  if(!x.length) return new Float32Array(n);
+  const grain = Math.min(2048, Math.max(256, Math.round(sr*0.05)));
+  const hop = Math.max(1, grain>>1);
+  const win = new Float32Array(grain);
+  for(let j=0;j<grain;j++) win[j] = 0.5 - 0.5*Math.cos(2*Math.PI*j/grain);
+  const out = new Float32Array(n + grain);
+  const ratio = x.length/n;
+  let o = 0, i = 0;
+  while(o < n && i < 4096){
+    const base = Math.round(i*hop*ratio);
+    for(let j=0;j<grain;j++){
+      const si = base + j;
+      if(si >= x.length) break;
+      out[o+j] += x[si]*win[j];
+    }
+    o += hop; i++;
+  }
+  return out.subarray(0, n);
+}
+
+function mixInto(dst, at, seg, fade){
+  const f = Math.max(1, fade|0);
+  for(let i=0;i<seg.length;i++){
+    const o = at + i;
+    if(o < 0) continue;
+    if(o >= dst.length) break;
+    let w = 1;
+    if(i < f) w = i/f;
+    else if(i > seg.length-1-f) w = Math.max(0, (seg.length-1-i)/f);
+    dst[o] += seg[i]*w;
+  }
+}
+
+async function renderVoiceProcessed(){
+  const v = state.voice; if(!v) return;
+  const token = ++voiceRenderToken;
+  const spb0 = 60/(v.bpm || state.bpm);
+  const spbNow = 60/state.bpm;
+  const dirty = v.renderedBpm !== state.bpm || state.melody.some(n=>typeof n.srcMidi === 'number' && (
+    n.midi !== n.srcMidi ||
+    Math.abs(n.start - n.srcBeat) > 1e-4 ||
+    Math.abs(n.dur - (n.srcDur||0)/spb0) > 1e-4
+  ));
+  if(!dirty){ v.processed = null; v.renderedBpm = null; return; }
+
+  const sr = v.buf.sampleRate;
+  const outLen = Math.ceil(32*spbNow*sr);
+  const out = new Float32Array(outLen);
+  const src = v.buf.getChannelData(0);
+  state.melody.forEach(n=>{
+    if(typeof n.srcStart !== 'number') return;
+    const ratio = Math.pow(2, (n.midi - (n.srcMidi!=null ? n.srcMidi : n.midi))/12);
+    const s0 = Math.max(0, Math.min(src.length-2, Math.round(n.srcStart*sr)));
+    const s1 = Math.max(s0+2, Math.min(src.length, Math.round((n.srcStart + (n.srcDur||0.25))*sr)));
+    const shifted = resampleLinear(src.subarray(s0, s1), ratio);
+    const targetLen = Math.max(256, Math.round(n.dur*spbNow*sr));
+    const seg = stretchTo(shifted, targetLen, sr);
+    mixInto(out, Math.round(n.start*spbNow*sr), seg, Math.round(sr*0.008));
+  });
+  if(token !== voiceRenderToken) return;
+
+  const buf = audio.ctx.createBuffer(1, outLen, sr);
+  buf.copyToChannel(out, 0);
+  v.processed = buf;
+  v.renderedBpm = state.bpm;
+  if(transport.playing) restartPlayback();
 }
 
 // 录音结束后把 MediaRecorder 的原始音频解码成原声轨
@@ -1298,16 +1422,15 @@ async function analyzeFile(file){
     });
     if(notes.length < 2) throw new Error('没听出稳定旋律，换一段人声更清楚的哼唱试试');
 
+    state.melody = notes;
+    state.key = state.keyOverride || detectKey(notes);
+    state.progIndex = 0;
+    autoArrange({});
     if(notes.mono && notes.sr){
       const vbuf = ctx.createBuffer(1, notes.mono.length, notes.sr);
       vbuf.copyToChannel(notes.mono, 0);
       setVoice({buf: vbuf, offset: notes.t0 || 0, bpm: state.bpm, gain: 1});
     }
-
-    state.melody = notes;
-    state.key = state.keyOverride || detectKey(notes);
-    state.progIndex = 0;
-    autoArrange({});
     renderAll();
     $('#recTime').textContent = '完成';
     $('#recHint').textContent = '已提取 ' + notes.length + ' 个音 · 可调速度再试';
@@ -1644,7 +1767,10 @@ function melodyFit(melody, plan){
     const c = plan[bar];
     if(!c) continue;
     const pcs = new Set((CHORD_INTERVALS[c.quality]||CHORD_INTERVALS.maj).map(iv=>pcOf(c.pc+iv)));
-    const w = clamp(n.dur, 0.25, 2);
+    const inBar = n.start - bar*4;
+    // 强拍上的音更该被和弦托住：1、3 拍权重更高
+    const strong = Math.abs(inBar - Math.round(inBar)) < 0.2 && (Math.round(inBar) % 2 === 0);
+    const w = clamp(n.dur, 0.25, 2)*(strong ? 1.35 : 0.85);
     score += pcs.has(pcOf(n.midi)) ? w : -w*0.4;
     if(pcOf(n.midi) === c.pc) score += w*0.35;
   }
@@ -1716,6 +1842,7 @@ function buildArrangement(melody, opts){
   const drums = [];
   if(style.drums){
     const swing = style.swing || 0;
+    const patSnare = style.drums.snare || '';
     plan.forEach((c, bar)=>{
       ['kick','snare','hat','ohat'].forEach(kind=>{
         const pat = style.drums[kind] || '';
@@ -1728,6 +1855,34 @@ function buildArrangement(melody, opts){
         }
       });
     });
+    // 人类化：轻微的音量/时值抖动，避免机械感（用固定种子保证每次编排一致）
+    let seed = (1234 + bars*7 + progIndex*13 + key.root) >>> 0;
+    const rnd = ()=>{ seed = (seed*1664525 + 1013904223) >>> 0; return seed/4294967296; };
+    drums.forEach(d=>{
+      d.vel = clamp(d.vel*(0.92 + rnd()*0.16), 0.05, 1);
+      if(d.kind !== 'kick') d.beat += (rnd()-0.5)*0.012;
+    });
+    // 反拍轻嗵（ghost snare），让律动有呼吸
+    if(style.drums.snare){
+      for(let bar=0; bar<bars; bar++){
+        for(const step of [3, 7, 11, 15]){
+          if(patSnare[step] === '.' && rnd() < 0.3){
+            drums.push({beat: bar*4 + step*0.25, kind:'snare', vel: 0.14 + rnd()*0.08});
+          }
+        }
+      }
+    }
+    // 最后两小节加一个简单的过门，段落收尾更自然
+    if(bars >= 4){
+      const fillBar = bars >= 8 ? bars-1 : bars-1;
+      for(let k=0;k<4;k++){
+        drums.push({beat: fillBar*4 + 3 + k*0.25, kind:'snare', vel: 0.34 + k*0.13});
+      }
+      if(bars >= 8) drums.push({beat: (bars-2)*4 + 3.5, kind:'snare', vel:0.3});
+    }
+    // 和弦/贝斯也做一点音量起伏
+    chords.forEach(c=>{ c.vel = clamp(c.vel*(0.95 + rnd()*0.1), 0.15, 1); });
+    bass.forEach(b=>{ b.vel = clamp(b.vel*(0.94 + rnd()*0.12), 0.15, 1); });
   }
 
   return {
@@ -1784,17 +1939,21 @@ const voiceNodes = [];
 function scheduleVoice(when){
   if(!state.voiceOn || !state.voice || !audio.ctx) return;
   const v = state.voice;
-  const rate = state.bpm/(v.bpm || state.bpm);
+  const buf = v.processed || v.buf;
+  const offset = v.processed ? 0 : (v.offset || 0);
+  const rate = v.processed ? 1 : state.bpm/(v.bpm || state.bpm);
   const wall = transport.totalBeats*transport.spb;
-  const dur = Math.min(wall*rate, Math.max(0, v.buf.duration - v.offset));
+  const dur = v.processed
+    ? Math.min(wall, Math.max(0, buf.duration/rate))
+    : Math.min(wall*rate, Math.max(0, buf.duration - offset));
   if(dur <= 0.05) return;
   const src = audio.ctx.createBufferSource();
-  src.buffer = v.buf;
+  src.buffer = buf;
   src.playbackRate.value = rate;
   const g = audio.ctx.createGain();
   g.gain.value = v.gain || 1;
   src.connect(g); g.connect(audio.master.input);
-  try{ src.start(when, v.offset, dur); }catch(e){ return; }
+  try{ src.start(when, offset, dur); }catch(e){ return; }
   voiceNodes.push(src);
   src.onended = ()=>{ const i = voiceNodes.indexOf(src); if(i >= 0) voiceNodes.splice(i,1); };
 }
@@ -1934,6 +2093,102 @@ function roundRect(g,x,y,w,h,r){
   g.closePath();
 }
 
+let rollHits = [], rollGeom = null;
+let editDrag = null, editMoved = false;
+
+function rollPoint(e){
+  const cv = $('#rollCanvas');
+  const r = cv.getBoundingClientRect();
+  return {x: e.clientX - r.left, y: e.clientY - r.top};
+}
+function rollHitAt(pt){
+  let best = null, bestD = 1e9;
+  for(let k=0;k<rollHits.length;k++){
+    const h = rollHits[k];
+    if(pt.y < h.y-5 || pt.y > h.y+h.h+5) continue;
+    if(pt.x < h.x-7 || pt.x > h.x+h.w+7) continue;
+    const d = Math.abs(pt.x - (h.x + h.w/2));
+    if(d < bestD){ bestD = d; best = h; }
+  }
+  if(!best) return null;
+  // 只有够宽的音符才把右端留成“改长短”的热区，免得窄音一碰就变长度
+  const zone = best.w > 16 ? Math.max(4, best.w*0.24) : 0;
+  return {i: best.i, resize: zone > 0 && pt.x >= best.x + best.w - zone};
+}
+function snapBeat(b){
+  const g = state.grid || 0.5;
+  return Math.max(0, Math.round(b/g)*g);
+}
+function rollMidiAt(pt){
+  const G = rollGeom; if(!G) return 60;
+  const f = (G.melTop + G.melH - pt.y)/G.melH;
+  return Math.round(G.lo + f*(G.hi-G.lo));
+}
+function commitMelodyEdit(){
+  const n = state.melody[state.selNote];
+  if(n){
+    n.start = clamp(n.start, 0, 31.5);
+    n.dur = clamp(n.dur, Math.min(0.25, (state.grid||0.5)/2), 8);
+    if(n.start + n.dur > 32) n.dur = Math.max(0.15, 32 - n.start);
+    n.midi = clamp(n.midi, 36, 96);
+  }
+  autoArrange({keepProg:true});
+  renderAll(); drawRoll(); saveState();
+  scheduleVoiceRender();
+  if(transport.playing) restartPlayback();
+}
+
+function onRollDown(e){
+  if(!state.editMode || state.recording) return;
+  const pt = rollPoint(e);
+  const hit = rollHitAt(pt);
+  if(!hit){ state.selNote = -1; drawRoll(); return; }
+  const n = state.melody[hit.i];
+  state.selNote = hit.i;
+  editMoved = false;
+  editDrag = {i:hit.i, mode: hit.resize ? 'resize' : 'move', x0:pt.x, y0:pt.y,
+              start:n.start, dur:n.dur, midi:n.midi};
+  e.preventDefault();
+  try{ e.target.setPointerCapture(e.pointerId); }catch(err){}
+  drawRoll();
+}
+
+function onRollMove(e){
+  if(!editDrag || !rollGeom) return;
+  e.preventDefault();
+  const pt = rollPoint(e);
+  const dx = pt.x - editDrag.x0, dy = pt.y - editDrag.y0;
+  if(Math.abs(dx) + Math.abs(dy) > 2) editMoved = true;
+  const n = state.melody[editDrag.i];
+  if(!n) return;
+  const G = rollGeom;
+  if(editDrag.mode === 'resize'){
+    n.dur = Math.max(0.15, snapBeat(editDrag.dur + dx/G.beatW));
+    n.dur = Math.min(n.dur, 32 - n.start);
+  }else{
+    n.start = snapBeat(editDrag.start + dx/G.beatW);
+    n.midi = rollMidiAt(pt);
+    if(n.start + n.dur > 32) n.start = Math.max(0, 32 - n.dur);
+  }
+  drawRoll();
+}
+
+function onRollUp(e){
+  if(!editDrag) return;
+  const moved = editMoved;
+  editDrag = null;
+  if(moved) commitMelodyEdit();
+}
+
+function updateNoteEdit(){
+  const bar = $('#noteEdit'), name = $('#neName');
+  if(!bar) return;
+  const n = state.melody[state.selNote];
+  const on = state.editMode && !!n;
+  bar.hidden = !on;
+  if(on) name.textContent = noteName(n.midi) + ' · ' + n.dur.toFixed(2) + ' 拍';
+}
+
 function drawRoll(){
   const cv = $('#rollCanvas');
   if(!cv) return;
@@ -1942,7 +2197,7 @@ function drawRoll(){
   const {g,w,h} = box;
 
   const arr = state.arr;
-  const melody = arr ? arr.melody : state.melody;
+  const melody = state.melody;
   const lastBeat = melody.reduce((m,n)=>Math.max(m, n.start+n.dur), 0);
   const totalBeats = arr ? arr.totalBeats : Math.max(16, Math.ceil((lastBeat+0.01)/4)*4);
 
@@ -2002,7 +2257,9 @@ function drawRoll(){
   }
 
   // 旋律
-  melody.forEach(n=>{
+  rollHits = [];
+  rollGeom = {padL, beatW, lo, hi, melTop, melH, totalBeats};
+  melody.forEach((n, i)=>{
     const x = xOf(n.start);
     const wd = Math.max(3, n.dur*beatW - 1.5);
     const y = yOf(n.midi);
@@ -2016,6 +2273,17 @@ function drawRoll(){
     roundRect(g, x, y-ht/2, wd, ht, 3);
     g.fill();
     g.shadowBlur = 0;
+    if(state.editMode){
+      rollHits.push({i, x, y: y-ht/2, w: wd, h: ht});
+      if(i === state.selNote){
+        g.strokeStyle = 'rgba(255,255,255,.92)';
+        g.lineWidth = 1.4;
+        roundRect(g, x-1.5, y-ht/2-1.5, wd+3, ht+3, 4);
+        g.stroke();
+        g.fillStyle = 'rgba(255,255,255,.85)';
+        g.fillRect(x+wd-3, y-ht/2-2, 3, ht+4);
+      }
+    }
     if(wd > 22 && ht > 8){
       g.fillStyle = 'rgba(60,26,4,.85)';
       g.font = '8px ui-monospace,Menlo,monospace';
@@ -2023,6 +2291,8 @@ function drawRoll(){
       g.fillText(pcName(n.midi), x+4, y);
     }
   });
+
+  updateNoteEdit();
 
   // 和弦
   if(arr){
@@ -2403,15 +2673,19 @@ async function exportWav(){
     });
     if(state.voiceOn && state.voice){
       const v = state.voice;
-      const rate = state.bpm/(v.bpm || state.bpm);
+      const buf = v.processed || v.buf;
+      const off = v.processed ? 0 : (v.offset || 0);
+      const rate = v.processed ? 1 : state.bpm/(v.bpm || state.bpm);
       const wall = state.arr.totalBeats*spb;
-      const vd = Math.min(wall*rate, Math.max(0, v.buf.duration - v.offset));
+      const vd = v.processed
+        ? Math.min(wall, Math.max(0, buf.duration/rate))
+        : Math.min(wall*rate, Math.max(0, buf.duration - off));
       if(vd > 0.05){
         const s = oc.createBufferSource();
-        s.buffer = v.buf; s.playbackRate.value = rate;
+        s.buffer = buf; s.playbackRate.value = rate;
         const g = oc.createGain(); g.gain.value = v.gain || 1;
         s.connect(g); g.connect(master.input);
-        s.start(0.15, v.offset, vd);
+        s.start(0.15, off, vd);
       }
     }
     const rendered = await oc.startRendering();
@@ -2578,11 +2852,45 @@ function bindEvents(){
   $('#bpmRange').addEventListener('change', ()=>{
     if(state.melody.length) autoArrange({keepProg:true});
     saveState();
+    scheduleVoiceRender();
+    if(transport.playing) restartPlayback();
   });
 
   $('#quantSel').addEventListener('change', e=>{
     const v = e.target.value;
     state.grid = v === '8' ? 0.5 : v === '16' ? 0.25 : 0;
+  });
+
+  $$('#noteEdit button').forEach(b=>{
+    b.addEventListener('click', ()=>{
+      const n = state.melody[state.selNote];
+      if(!n) return;
+      const g = state.grid || 0.5;
+      const act = b.dataset.ne;
+      if(act === 'pitchUp') n.midi = clamp(n.midi+1, 36, 96);
+      else if(act === 'pitchDown') n.midi = clamp(n.midi-1, 36, 96);
+      else if(act === 'durUp') n.dur = Math.min(32-n.start, n.dur + g);
+      else if(act === 'durDown') n.dur = Math.max(Math.min(0.25,g/2), n.dur - g);
+      else if(act === 'del'){ state.melody.splice(state.selNote,1); state.selNote = -1; }
+      autoArrange({keepProg:true});
+      renderAll(); drawRoll(); saveState(); scheduleVoiceRender();
+      if(transport.playing) restartPlayback();
+    });
+  });
+
+  const rc = $('#rollCanvas');
+  rc.addEventListener('pointerdown', onRollDown);
+  rc.addEventListener('pointermove', onRollMove);
+  rc.addEventListener('pointerup', onRollUp);
+  rc.addEventListener('pointercancel', onRollUp);
+
+  $('#editBtn').addEventListener('click', ()=>{
+    state.editMode = !state.editMode;
+    if(!state.editMode) state.selNote = -1;
+    document.body.classList.toggle('editing', state.editMode);
+    $('#editBtn').classList.toggle('on', state.editMode);
+    drawRoll();
+    if(state.editMode && !state.melody.length) toast('先哼一段，或点「示例」载入旋律，再拖音符');
   });
 
   $('#playBtn').addEventListener('click', togglePlay);
@@ -2655,6 +2963,33 @@ function bindEvents(){
   document.addEventListener('keydown', e=>{
     const tag = (e.target.tagName || '').toLowerCase();
     if(tag === 'input' || tag === 'select' || tag === 'textarea') return;
+
+    if(state.editMode && state.selNote >= 0 && state.melody[state.selNote]){
+      const n = state.melody[state.selNote];
+      const g = state.grid || 0.5;
+      let used = true;
+      if(e.key === 'ArrowUp') n.midi = clamp(n.midi+1, 36, 96);
+      else if(e.key === 'ArrowDown') n.midi = clamp(n.midi-1, 36, 96);
+      else if(e.key === 'ArrowRight' && e.shiftKey) n.dur = Math.min(8, n.dur + g);
+      else if(e.key === 'ArrowLeft' && e.shiftKey) n.dur = Math.max(g/2, n.dur - g);
+      else if(e.key === 'ArrowRight') n.start = Math.min(31.5, n.start + g);
+      else if(e.key === 'ArrowLeft') n.start = Math.max(0, n.start - g);
+      else if(e.key === 'Delete' || e.key === 'Backspace'){ state.melody.splice(state.selNote,1); state.selNote = -1; }
+      else used = false;
+      if(used){
+        e.preventDefault();
+        if(state.melody.length){ autoArrange({keepProg:true}); renderAll(); drawRoll(); saveState(); scheduleVoiceRender(); if(transport.playing) restartPlayback(); }
+        return;
+      }
+    }
+    if(e.key.toLowerCase() === 'e' && !e.metaKey && !e.ctrlKey){
+      state.editMode = !state.editMode;
+      if(!state.editMode) state.selNote = -1;
+      document.body.classList.toggle('editing', state.editMode);
+      $('#editBtn').classList.toggle('on', state.editMode);
+      drawRoll();
+      return;
+    }
 
     if(e.code === 'Space'){
       e.preventDefault();
@@ -2771,7 +3106,7 @@ function init(){
 }
 
   // 调试钩子：便于自动化测试
-  window.__HUMM = {state, audio, transport, buildArrangement, autoArrange, startPlayback, stopPlayback, exportWav, exportMidi, startRec, stopRec, analyzeFile, extractNotesFromAudio, setMode, detectKey, DEMO, quantizeMelody, foldOctaves, detectPitch, PitchTracker, mixDownMono};
+  window.__HUMM = {state, audio, transport, get rollHits(){return rollHits;}, get rollGeom(){return rollGeom;}, buildArrangement, autoArrange, startPlayback, stopPlayback, exportWav, exportMidi, startRec, stopRec, analyzeFile, extractNotesFromAudio, setMode, detectKey, DEMO, quantizeMelody, foldOctaves, detectPitch, PitchTracker, mixDownMono, commitMelodyEdit, scheduleVoiceRender, renderVoiceProcessed, tagVoiceSources, setVoice, drawRoll};
 
 if(document.readyState === 'loading'){
   document.addEventListener('DOMContentLoaded', init);
