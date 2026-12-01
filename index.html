@@ -204,7 +204,9 @@ select:focus{border-color:rgba(255,180,92,.5)}
 .chip:hover{background:rgba(255,255,255,.055);border-color:rgba(255,255,255,.16)}
 .chip.active{border-color:rgba(255,180,92,.55);background:linear-gradient(180deg,rgba(255,180,92,.16),rgba(255,180,92,.04));color:#ffe3bf}
 .chip.active small{color:#c99a62}
-.switches{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.switches{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.switch.dim{opacity:.45}
+.switch.dim i{background:transparent;border:1px solid rgba(255,255,255,.28)}
 .switch{display:flex;align-items:center;gap:6px;padding:7px 9px;border-radius:8px;border:1px solid var(--line);
   background:rgba(255,255,255,.02);color:var(--dim2);font-size:11px;cursor:pointer;transition:.16s}
 .switch i{width:6px;height:6px;border-radius:50%;background:#3a3744;transition:.16s;flex:none}
@@ -413,6 +415,7 @@ footer #fileHint.warn{color:#ffb08a}
           <button class="switch on" id="swBass"><i></i>贝斯</button>
           <button class="switch on" id="swDrums"><i></i>鼓组</button>
           <button class="switch on" id="swVocal"><i></i>哼唱</button>
+          <button class="switch dim" id="swVoice"><i></i>原声</button>
         </div>
       </div>
 
@@ -1002,6 +1005,7 @@ const state = {
   melody:[], arr:null, key:null,
   style:'rnb', inst:null,
   bassOn:true, drumsOn:true, vocalOn:true, loop:true,
+  voice:null, voiceOn:true,
   progIndex:0, userPickedInst:false,
   recording:false, countIn:false,
   keyOctave:0
@@ -1233,7 +1237,37 @@ async function extractNotesFromAudio(buf, onProgress){
     const start = Math.min(n.start, 31.9);
     return {midi:n.midi, start, dur:Math.max(0.08, Math.min(n.dur, 32-start))};
   });
-  return foldOctaves(notes);
+  const folded = foldOctaves(notes);
+  folded.t0 = t0; folded.sr = sr; folded.mono = mono;
+  return folded;
+}
+
+function setVoice(v){
+  state.voice = v;
+  state.voiceOn = true;
+  state.vocalOn = false;   // 有原声时默认关掉合成人声，避免两条旋律打架
+  renderAll();
+}
+
+// 录音结束后把 MediaRecorder 的原始音频解码成原声轨
+async function finalizeRecAudio(){
+  if(!rec.keepVoice || !rec.chunks.length) return;
+  const type = rec.chunks[0].type || 'audio/webm';
+  const blob = new Blob(rec.chunks, {type});
+  rec.chunks = [];
+  try{
+    const ctx = ensureAudio();
+    const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+    let peak = 0;
+    for(let c=0;c<buf.numberOfChannels;c++){
+      const d = buf.getChannelData(c);
+      for(let i=0;i<d.length;i+=4) peak = Math.max(peak, Math.abs(d[i]));
+    }
+    setVoice({buf, offset: Math.max(0, rec.start - rec.mrStart), bpm: rec.bpm,
+              gain: peak > 0 ? clamp(0.45/peak, 1, 6) : 1});
+    toast('原声轨已加入 · 可在声部里开关');
+    if(transport.playing) restartPlayback();
+  }catch(err){ console.warn('原声解码失败', err); }
 }
 
 async function analyzeFile(file){
@@ -1263,6 +1297,12 @@ async function analyzeFile(file){
       $('#recHint').textContent = '正在识别旋律…';
     });
     if(notes.length < 2) throw new Error('没听出稳定旋律，换一段人声更清楚的哼唱试试');
+
+    if(notes.mono && notes.sr){
+      const vbuf = ctx.createBuffer(1, notes.mono.length, notes.sr);
+      vbuf.copyToChannel(notes.mono, 0);
+      setVoice({buf: vbuf, offset: notes.t0 || 0, bpm: state.bpm, gain: 1});
+    }
 
     state.melody = notes;
     state.key = state.keyOverride || detectKey(notes);
@@ -1332,7 +1372,8 @@ async function ensureMic(){
 }
 
 const rec = {tracker:null, t0:0, start:0, spb:0.625, bpm:96, notes:[], keys:new Map(),
-             raf:0, timer:0, rms:0, frame:0};
+             raf:0, timer:0, rms:0, frame:0,
+             mr:null, mrStart:0, chunks:[], keepVoice:false};
 
 function keyToMidi(e){
   const map = {a:0,w:1,s:2,e:3,d:4,f:5,t:6,g:7,y:8,h:9,u:10,j:11,k:12};
@@ -1370,6 +1411,18 @@ async function startRec(){
   rec.t0 = ctx.currentTime + 0.08;
   rec.start = rec.t0 + 4*spb;
 
+  rec.mr = null; rec.chunks = []; rec.keepVoice = true;
+  rec.mrStart = rec.t0;
+  if(state.mode === 'mic' && mic.stream && window.MediaRecorder){
+    try{
+      const mr = new MediaRecorder(mic.stream);
+      mr.ondataavailable = e=>{ if(e.data && e.data.size) rec.chunks.push(e.data); };
+      mr.onstop = ()=>finalizeRecAudio();
+      mr.start();
+      rec.mr = mr;
+    }catch(e){ rec.mr = null; }
+  }
+
   // 只打四拍预备，录音期间不打点，避免节拍声串进麦克风
   for(let i=0;i<4;i++) audio.synth.drum('click', rec.t0 + i*spb, i===0?0.9:0.55);
   const bars = 8;
@@ -1378,6 +1431,9 @@ async function startRec(){
   state.countIn = true;
   state.melody = [];
   state.arr = null;
+  state.voice = null;
+  state.voiceOn = false;
+  state.vocalOn = true;   // 没有原声时至少保留合成人声旋律
   renderAll();
   setStatus('count', '预备 4 拍');
   $('#stage').classList.add('recording','live');
@@ -1441,6 +1497,10 @@ function cancelRec(){
 function finishRec(){
   const ctx = audio.ctx;
   const now = ctx ? ctx.currentTime : 0;
+  if(rec.mr){
+    try{ rec.keepVoice = !rec.cancelPlay; rec.mr.stop(); }catch(e){}
+    rec.mr = null;
+  }
   state.recording = false;
   state.countIn = false;
   clearTimeout(rec.timer);
@@ -1720,6 +1780,29 @@ function fireEvent(ev, when){
   }
 }
 
+const voiceNodes = [];
+function scheduleVoice(when){
+  if(!state.voiceOn || !state.voice || !audio.ctx) return;
+  const v = state.voice;
+  const rate = state.bpm/(v.bpm || state.bpm);
+  const wall = transport.totalBeats*transport.spb;
+  const dur = Math.min(wall*rate, Math.max(0, v.buf.duration - v.offset));
+  if(dur <= 0.05) return;
+  const src = audio.ctx.createBufferSource();
+  src.buffer = v.buf;
+  src.playbackRate.value = rate;
+  const g = audio.ctx.createGain();
+  g.gain.value = v.gain || 1;
+  src.connect(g); g.connect(audio.master.input);
+  try{ src.start(when, v.offset, dur); }catch(e){ return; }
+  voiceNodes.push(src);
+  src.onended = ()=>{ const i = voiceNodes.indexOf(src); if(i >= 0) voiceNodes.splice(i,1); };
+}
+function stopVoice(){
+  voiceNodes.forEach(n=>{ try{ n.stop(); }catch(e){} });
+  voiceNodes.length = 0;
+}
+
 function startPlayback(){
   const ctx = ensureAudio();
   if(!ctx) return;
@@ -1738,6 +1821,7 @@ function startPlayback(){
   transport.ptr = 0;
   transport.playing = true;
   transport.timer = setInterval(tickTransport, 25);
+  scheduleVoice(transport.cycleStart);
 
   setStatus('play', '播放中');
   $('#playBtn').classList.add('playing');
@@ -1757,6 +1841,7 @@ function tickTransport(){
     if(!state.loop) break;
     transport.cycleStart = end;
     transport.ptr = 0;
+    scheduleVoice(transport.cycleStart);
   }
 
   while(transport.ptr < transport.events.length){
@@ -1774,6 +1859,7 @@ function tickTransport(){
 }
 
 function stopPlayback(){
+  stopVoice();
   if(transport.timer){ clearInterval(transport.timer); transport.timer = 0; }
   transport.playing = false;
   transport.ptr = 0;
@@ -2109,6 +2195,7 @@ function loadDemo(){
   if(state.recording) stopRec();
   ensureAudio();
   stopPlayback();
+  state.voice = null; state.voiceOn = false; state.vocalOn = true;
   state.melody = DEMO.map(n=>({...n}));
   state.key = {root:9, mode:'minor'};
   state.keyOverride = null;
@@ -2154,6 +2241,11 @@ function renderAll(){
   $('#swBass').classList.toggle('on', state.bassOn);
   $('#swDrums').classList.toggle('on', state.drumsOn);
   $('#swVocal').classList.toggle('on', state.vocalOn);
+  const sv = $('#swVoice');
+  if(sv){
+    sv.classList.toggle('on', !!state.voiceOn && !!state.voice);
+    sv.classList.toggle('dim', !state.voice);
+  }
   $('#loopBtn').classList.toggle('on', state.loop);
 
   const sel = $('#keySel');
@@ -2309,6 +2401,19 @@ async function exportWav(){
       else if(ev.type === 'mel') syn.vocalNote(ev.midi, t, Math.max(0.1, ev.dur*spb), ev.vel);
       else if(ev.type === 'drum') syn.drum(ev.drum, t, ev.vel);
     });
+    if(state.voiceOn && state.voice){
+      const v = state.voice;
+      const rate = state.bpm/(v.bpm || state.bpm);
+      const wall = state.arr.totalBeats*spb;
+      const vd = Math.min(wall*rate, Math.max(0, v.buf.duration - v.offset));
+      if(vd > 0.05){
+        const s = oc.createBufferSource();
+        s.buffer = v.buf; s.playbackRate.value = rate;
+        const g = oc.createGain(); g.gain.value = v.gain || 1;
+        s.connect(g); g.connect(master.input);
+        s.start(0.15, v.offset, vd);
+      }
+    }
     const rendered = await oc.startRendering();
     let peak = 0;
     for(let c=0;c<rendered.numberOfChannels;c++){
@@ -2415,6 +2520,7 @@ function saveState(){
       melody: state.melody, key: state.key, keyOverride: state.keyOverride,
       bpm: state.bpm, style: state.style, inst: state.inst,
       bassOn: state.bassOn, drumsOn: state.drumsOn, vocalOn: state.vocalOn,
+      voiceOn: state.voiceOn,
       progIndex: state.progIndex, vol: state.vol, userPickedInst: state.userPickedInst
     }));
   }catch(e){}
@@ -2432,6 +2538,7 @@ function restoreState(){
     state.bassOn = saved.bassOn !== false;
     state.drumsOn = saved.drumsOn !== false;
     state.vocalOn = saved.vocalOn !== false;
+    state.voiceOn = saved.voiceOn !== false;
     if(saved.keyOverride) state.keyOverride = saved.keyOverride;
     if(Array.isArray(saved.melody) && saved.melody.length){
       state.melody = saved.melody
@@ -2442,6 +2549,7 @@ function restoreState(){
       autoArrange({keepProg: true});
     }
   }
+  if(!state.voice) state.vocalOn = true;   // 原声不持久化，刷新后回到合成人声，避免旋律整轨消失
   applyVolume();
 }
 
@@ -2497,6 +2605,12 @@ function bindEvents(){
   });
   $('#swVocal').addEventListener('click', ()=>{
     state.vocalOn = !state.vocalOn;
+    renderAll(); saveState();
+    if(transport.playing) restartPlayback();
+  });
+  $('#swVoice').addEventListener('click', ()=>{
+    if(!state.voice){ toast('还没有原声：先录一段，或上传一段音频'); return; }
+    state.voiceOn = !state.voiceOn;
     renderAll(); saveState();
     if(transport.playing) restartPlayback();
   });
