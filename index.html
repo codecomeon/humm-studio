@@ -189,6 +189,7 @@ select:focus{border-color:rgba(255,180,92,.5)}
 .legend kbd{font-family:var(--mono);font-size:9px;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:1px 4px;color:var(--dim);margin-right:4px}
 
 /* ---------- side panel ---------- */
+.inst-hint{display:none;margin:7px 2px 0;font-size:11.5px;line-height:1.5;color:var(--dim)}.inst-hint.show{display:block}
 .panel-side{display:flex;flex-direction:column;gap:10px}
 .group{display:flex;flex-direction:column;gap:6px;flex:none}
 .group h3{margin:0;font-size:10px;font-weight:500;letter-spacing:.14em;color:var(--dim);display:flex;align-items:center;gap:8px}
@@ -403,6 +404,7 @@ footer #fileHint.warn{color:#ffb08a}
       <div class="group">
         <h3>乐器 <span>INSTRUMENT</span></h3>
         <div class="chips grid2" id="instChips"></div>
+        <p class="inst-hint" id="instHint">未选择乐器 · 点一个，和弦才会加入伴奏</p>
       </div>
 
       <div class="group">
@@ -915,8 +917,8 @@ function createSynth(ctx, out){
     const bp = ctx.createBiquadFilter(); bp.type='bandpass'; bp.frequency.value = 900; bp.Q.value = 0.9;
     const g = ctx.createGain();
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(vel*0.3, t+0.035);
-    g.gain.setTargetAtTime(vel*0.24, t+0.06, 0.25);
+    g.gain.linearRampToValueAtTime(vel*0.5, t+0.035);
+    g.gain.setTargetAtTime(vel*0.4, t+0.06, 0.25);
     g.gain.setTargetAtTime(0.0001, t+Math.max(0.12,dur), 0.07);
     o1.connect(g); o2.connect(g2); g2.connect(g);
     g.connect(lp); lp.connect(out);
@@ -998,7 +1000,7 @@ function createSynth(ctx, out){
 const state = {
   mode:'mic', bpm:96, grid:0.5,
   melody:[], arr:null, key:null,
-  style:'rnb', inst:'rhodes',
+  style:'rnb', inst:null,
   bassOn:true, drumsOn:true, vocalOn:true, loop:true,
   progIndex:0, userPickedInst:false,
   recording:false, countIn:false,
@@ -1689,11 +1691,13 @@ function buildEvents(arr){
   const ev = [];
   if(!arr) return ev;
   if(state.vocalOn){
-    arr.melody.forEach(n=>ev.push({beat:n.start, type:'mel', midi:n.midi, dur:Math.max(0.1, n.dur), vel:0.88}));
+    arr.melody.forEach(n=>ev.push({beat:n.start, type:'mel', midi:n.midi, dur:Math.max(0.1, n.dur), vel:1}));
   }
-  arr.chords.forEach(c=>{
-    c.notes.forEach(m=>ev.push({beat:c.beat, type:'chord', midi:m, dur:c.dur, vel:c.vel}));
-  });
+  if(state.inst){
+    arr.chords.forEach(c=>{
+      c.notes.forEach(m=>ev.push({beat:c.beat, type:'chord', midi:m, dur:c.dur, vel:c.vel}));
+    });
+  }
   if(state.bassOn){
     arr.bass.forEach(n=>ev.push({beat:n.start, type:'bass', midi:n.midi, dur:n.dur, vel:n.vel}));
   }
@@ -1706,7 +1710,7 @@ function buildEvents(arr){
 function fireEvent(ev, when){
   const spb = transport.spb;
   if(ev.type === 'chord'){
-    audio.synth.note(state.inst, ev.midi, when, Math.max(0.1, ev.dur*spb), ev.vel);
+    audio.synth.note(state.inst || 'piano', ev.midi, when, Math.max(0.1, ev.dur*spb), ev.vel);
   }else if(ev.type === 'bass'){
     audio.synth.bassNote(ev.midi, when, Math.max(0.1, ev.dur*spb), ev.vel);
   }else if(ev.type === 'mel'){
@@ -2146,6 +2150,7 @@ function renderAll(){
 
   $$('#styleChips .chip').forEach(b=>b.classList.toggle('active', b.dataset.style === state.style));
   $$('#instChips .chip').forEach(b=>b.classList.toggle('active', b.dataset.inst === state.inst));
+  const ih = $('#instHint'); if(ih) ih.classList.toggle('show', !state.inst);
   $('#swBass').classList.toggle('on', state.bassOn);
   $('#swDrums').classList.toggle('on', state.drumsOn);
   $('#swVocal').classList.toggle('on', state.vocalOn);
@@ -2217,10 +2222,6 @@ function buildUI(){
 
 function selectStyle(id){
   state.style = id;
-  const st = STYLE_DEFS[id];
-  if(!state.userPickedInst && st.suggest && INSTRUMENTS.some(i=>i.id===st.suggest)){
-    state.inst = st.suggest;
-  }
   state.progIndex = 0;
   renderAll();
   if(state.melody.length){
@@ -2241,7 +2242,7 @@ function selectInst(id){
 
 function previewSound(){
   const ctx = ensureAudio();
-  if(!ctx) return;
+  if(!ctx || !state.inst) return;
   const t = ctx.currentTime + 0.03;
   const key = state.key || {root:0, mode:'major'};
   const notes = voiceChord(key.root, 'maj7', null);
@@ -2303,7 +2304,7 @@ async function exportWav(){
     const evs = buildEvents(state.arr);
     evs.forEach(ev=>{
       const t = 0.15 + ev.beat*spb;
-      if(ev.type === 'chord') syn.note(state.inst, ev.midi, t, Math.max(0.1, ev.dur*spb), ev.vel);
+      if(ev.type === 'chord') syn.note(state.inst || 'piano', ev.midi, t, Math.max(0.1, ev.dur*spb), ev.vel);
       else if(ev.type === 'bass') syn.bassNote(ev.midi, t, Math.max(0.1, ev.dur*spb), ev.vel);
       else if(ev.type === 'mel') syn.vocalNote(ev.midi, t, Math.max(0.1, ev.dur*spb), ev.vel);
       else if(ev.type === 'drum') syn.drum(ev.drum, t, ev.vel);
@@ -2414,7 +2415,7 @@ function saveState(){
       melody: state.melody, key: state.key, keyOverride: state.keyOverride,
       bpm: state.bpm, style: state.style, inst: state.inst,
       bassOn: state.bassOn, drumsOn: state.drumsOn, vocalOn: state.vocalOn,
-      progIndex: state.progIndex, vol: state.vol
+      progIndex: state.progIndex, vol: state.vol, userPickedInst: state.userPickedInst
     }));
   }catch(e){}
 }
@@ -2425,7 +2426,8 @@ function restoreState(){
   if(saved){
     if(typeof saved.bpm === 'number') state.bpm = clamp(Math.round(saved.bpm), 60, 160);
     if(saved.style && STYLE_DEFS[saved.style]) state.style = saved.style;
-    if(saved.inst && INSTRUMENTS.some(i=>i.id===saved.inst)) state.inst = saved.inst;
+    if(saved.userPickedInst && saved.inst && INSTRUMENTS.some(i=>i.id===saved.inst)) state.inst = saved.inst;
+    state.userPickedInst = !!(saved.userPickedInst && saved.inst);
     if(typeof saved.vol === 'number') state.vol = clamp(saved.vol, 0, 100);
     state.bassOn = saved.bassOn !== false;
     state.drumsOn = saved.drumsOn !== false;
@@ -2567,7 +2569,7 @@ function bindEvents(){
     e.preventDefault();
     ensureAudio();
     if(audio.ctx){
-      audio.synth.note(state.inst, midi, audio.ctx.currentTime + 0.01, 0.8, 0.6);
+      audio.synth.note(state.inst || 'piano', midi, audio.ctx.currentTime + 0.01, 0.8, 0.6);
     }
     if(state.recording && state.mode === 'keys' && audio.ctx && audio.ctx.currentTime >= rec.start){
       rec.keys.set(e.code, {midi, start: audio.ctx.currentTime});
@@ -2596,6 +2598,7 @@ function bindEvents(){
 async function runSelfTest(){
   try{
     ensureAudio();
+    state.inst = state.inst || 'rhodes';
     state.melody = DEMO.map(n=>({...n}));
     state.key = detectKey(state.melody);
     autoArrange({});
@@ -2608,7 +2611,7 @@ async function runSelfTest(){
     const syn = createSynth(oc, master.input);
     ev.filter(x=>x.beat < 8).forEach(x=>{
       const t = 0.05 + x.beat*0.62;
-      if(x.type === 'chord') syn.note(state.inst, x.midi, t, Math.max(0.1,x.dur*0.62), x.vel);
+      if(x.type === 'chord') syn.note(state.inst || 'piano', x.midi, t, Math.max(0.1,x.dur*0.62), x.vel);
       else if(x.type === 'bass') syn.bassNote(x.midi, t, Math.max(0.1,x.dur*0.62), x.vel);
       else if(x.type === 'mel') syn.vocalNote(x.midi, t, Math.max(0.1,x.dur*0.62), x.vel);
       else syn.drum(x.drum, t, x.vel);
