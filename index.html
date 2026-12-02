@@ -363,7 +363,7 @@ footer #fileHint.warn{color:#ffb08a}
         <h3>怎么用 <span>HOW IT WORKS</span></h3>
         <ol>
           <li><b>1</b><span>点「开始」哼一段旋律，四拍预备后录 <i>8 小节</i>；也可切「键盘」弹奏</span></li>
-          <li><b>2</b><span>选<i>风格</i>和<i>乐器</i>，自动补上和弦、贝斯与鼓；点铅笔可逐个音改音高/长短</span></li>
+          <li><b>2</b><span>选<i>风格</i>和<i>乐器</i>，和弦/贝斯/鼓按你哼的音符逐小节重配；点铅笔可改音高/长短</span></li>
           <li><b>3</b><span>点「换个走向」换一版，满意后导出 <i>WAV / MIDI</i>（含原声）</span></li>
         </ol>
       </div>
@@ -484,9 +484,11 @@ const $$ = (s,r=document)=>Array.from(r.querySelectorAll(s));
 const clamp = (v,a,b)=>v<a?a:v>b?b:v;
 const mtof  = m=>440*Math.pow(2,(m-69)/12);
 const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const FLAT_NAMES = ['C','Db','D','Eb','E','F','Gb','G','Ab','A','Bb','B'];
+let useFlat = false;
 const pcOf = m=>((m%12)+12)%12;
-const noteName = m=>NOTE_NAMES[pcOf(m)]+(Math.floor(m/12)-1);
-const pcName = pc=>NOTE_NAMES[((pc%12)+12)%12];
+const noteName = m=>(useFlat?FLAT_NAMES:NOTE_NAMES)[pcOf(m)]+(Math.floor(m/12)-1);
+const pcName = pc=>(useFlat?FLAT_NAMES:NOTE_NAMES)[((pc%12)+12)%12];
 const STORE_KEY = 'hummstudio.v1';
 
 /* =========================================================
@@ -1777,10 +1779,180 @@ function melodyFit(melody, plan){
   return score;
 }
 
+/* ---- 按旋律推断和声：每个小节从候选和弦里打分，再全局串成走向 ---- */
+const QUALITY_TONES = {
+  maj:{0:1,4:.95,7:.8}, min:{0:1,3:.95,7:.8}, dim:{0:1,3:.9,6:.7},
+  maj7:{0:1,4:.95,7:.8,11:.55}, m7:{0:1,3:.95,7:.8,10:.55}, dom7:{0:1,4:.95,7:.8,10:.6},
+  m7b5:{0:1,3:.9,6:.7,10:.5}, add9:{0:1,4:.9,7:.75,2:.45}, six:{0:1,4:.9,7:.8,9:.55},
+  m6:{0:1,3:.9,7:.75,9:.55}, sus4:{0:1,5:.9,7:.8}, power:{0:1,7:.75}
+};
+function tonesOf(c){ return QUALITY_TONES[c.quality] || QUALITY_TONES.maj; }
+
+function harmonyCandidates(key, style){
+  const steps = key.mode === 'major' ? [0,2,4,5,7,9,11] : [0,2,3,5,7,8,10];
+  if(style.forceMajor){
+    // 蓝调：全部用属七，让旋律决定 I/IV/V 的位置
+    const r = key.root;
+    return [
+      {pc:r, quality:'dom7', base:0.35}, {pc:(r+5)%12, quality:'dom7', base:0.3},
+      {pc:(r+7)%12, quality:'dom7', base:0.3}, {pc:(r+10)%12, quality:'dom7', base:0.2},
+      {pc:(r+2)%12, quality:'m7', base:0.15}, {pc:(r+9)%12, quality:'m7', base:0.15}
+    ];
+  }
+  const out = [], seen = new Set();
+  const push = (pc,q,base)=>{ const k=pc+':'+q; if(seen.has(k)) return; seen.add(k); out.push({pc, quality:q, base:base||0}); };
+  for(let deg=0; deg<7; deg++){
+    const root = (key.root + steps[deg]) % 12;
+    const third = (key.root + steps[(deg+2)%7]) % 12;
+    const fifth = (key.root + steps[(deg+4)%7]) % 12;
+    const sev = (key.root + steps[(deg+6)%7]) % 12;
+    const t = (third-root+12)%12, f = (fifth-root+12)%12;
+    const tri = t===4 ? (f===7?'maj':null) : (t===3 ? (f===6?'dim':'min') : 'maj');
+    if(!tri) continue;
+    push(root, tri, 0.25);
+    const sv = (sev-root+12)%12;
+    if(tri==='maj') push(root, sv===11?'maj7':'dom7', 0.15);
+    else if(tri==='min') push(root, 'm7', 0.15);
+    else push(root, 'm7b5', 0.1);
+  }
+  // 副属和弦：让旋律里的临时导音有地方落
+  for(let deg=0; deg<7; deg++){
+    const target = (key.root + steps[deg]) % 12;
+    push((target+7)%12, 'dom7', -0.05);
+  }
+  // 借用色彩
+  push(key.root, 'sus4', -0.02);
+  if(key.mode === 'major'){
+    push((key.root+5)%12, 'min', 0);      // iv
+    push((key.root+10)%12, 'maj', 0);     // bVII
+    push((key.root+9)%12, 'min', 0);      // vi
+  }else{
+    push((key.root+5)%12, 'maj', 0.05);   // 多利亚 IV
+    push((key.root+7)%12, 'maj', 0.05);   // 和声小调 V
+  }
+  return out;
+}
+
+function barWeights(melody, bars){
+  const W = [], SW = [], onsets = [];
+  for(let b=0;b<bars;b++){ W.push(new Array(12).fill(0)); SW.push(new Array(12).fill(0)); onsets.push([]); }
+  const addFrom = (n, b0, b1)=>{
+    const bar = Math.floor(b0/4);
+    if(bar<0 || bar>=bars) return;
+    for(let beat=b0; beat<b1; beat+=0.25){
+      const bar2 = Math.floor(beat/4);
+      if(bar2<0 || bar2>=bars) break;
+      const inBar = ((beat % 4) + 4) % 4;
+      const overlap = Math.min(b1, beat+0.25) - Math.max(b0, beat);
+      if(overlap <= 0) continue;
+      const strong = Math.abs(inBar) < 0.01 || Math.abs(inBar-2) < 0.01;
+      const w = overlap * (strong ? 1.7 : 0.9);
+      W[bar2][pcOf(n.midi)] += w;
+      if(strong) SW[bar2][pcOf(n.midi)] += overlap;
+    }
+  };
+  melody.forEach(n=>{
+    const s = n.start, e = n.start + n.dur;
+    addFrom(n, s, e);
+    const bar = Math.floor(s/4 + 1e-6);
+    if(bar>=0 && bar<bars) onsets[bar].push(+(s - bar*4).toFixed(3));
+  });
+  return {W, SW, onsets};
+}
+
+function scoreBarChord(w, sw, c){
+  const tones = tonesOf(c);
+  let sc = c.base || 0, total = 0;
+  for(let pc=0; pc<12; pc++){
+    const wt = w[pc]; if(!wt) continue; total += wt;
+    const tw = tones[(pc - c.pc + 12) % 12];
+    sc += tw != null ? wt*tw : -wt*0.55;
+    if(sw[pc]) sc += sw[pc]*(tw != null ? 0.3 : -0.4);
+  }
+  if(w[c.pc] > 0) sc += 0.35;
+  return total > 0 ? sc : sc - 0.15;   // 空小节倾向简洁
+}
+
+function transScore(a, b){
+  const ta = tonesOf(a), tb = tonesOf(b);
+  let common = 0;
+  for(const k in ta) if(tb[k] != null) common++;
+  const motion = (b.pc - a.pc + 12) % 12;
+  let sc = common*0.2;
+  if(motion === 5) sc += 0.55;
+  else if(motion === 7) sc += 0.4;
+  else if(motion === 2 || motion === 10) sc += 0.2;
+  else if(motion === 6) sc -= 0.45;
+  if(a.pc === b.pc) sc -= 0.5;
+  return sc;
+}
+
+function inferHarmony(melody, bars, key, style){
+  const cand = harmonyCandidates(key, style);
+  const {W, SW, onsets} = barWeights(melody, bars);
+  const barSc = W.map((w,b)=> cand.map(c=>scoreBarChord(w, SW[b], c)));
+  let beam = [{plan:[], score:0}];
+  for(let b=0; b<bars; b++){
+    const next = [];
+    for(const st of beam){
+      const prev = st.plan[st.plan.length-1];
+      for(let ci=0; ci<cand.length; ci++){
+        let sc = st.score + barSc[b][ci];
+        if(prev) sc += transScore(prev, cand[ci]);
+        next.push({plan: st.plan.concat([cand[ci]]), score: sc});
+      }
+    }
+    next.sort((x,y)=>y.score-x.score);
+    const kept = [], seen = new Set();
+    for(const x of next){
+      const sig = x.plan.map(p=>p.pc+':'+p.quality).join('|');
+      if(seen.has(sig)) continue;
+      seen.add(sig); kept.push(x);
+      if(kept.length >= 8) break;
+    }
+    beam = kept;
+  }
+  beam.forEach(st=>{
+    const last = st.plan[st.plan.length-1];
+    if(last.pc === key.root) st.score += 0.9;
+    else if((last.pc + 5) % 12 === key.root) st.score += 0.3;
+    const distinct = new Set(st.plan.map(p=>p.pc+':'+p.quality)).size;
+    st.score -= Math.max(0, distinct - Math.min(6, bars))*0.2;
+  });
+  beam.sort((x,y)=>y.score-x.score);
+  // 最优版按契合度；其余版本刻意挑跟已有版本差异大的，保证“换一版”真的听得出不同
+  const planDiff = (a, b)=>{
+    let d = 0;
+    for(let i=0;i<a.length;i++){
+      if(a[i].pc !== b[i].pc) d += 1;
+      else if(a[i].quality !== b[i].quality) d += 0.5;
+    }
+    return d/a.length;
+  };
+  const pool = beam.slice(0, 48).filter((st,i,arr)=>arr.findIndex(x=>x.plan.map(p=>p.pc+':'+p.quality).join('|')===st.plan.map(p=>p.pc+':'+p.quality).join('|')) === i);
+  const plans = [];
+  if(pool.length){ plans.push(pool[0].plan); }
+  while(plans.length < 4 && pool.length > plans.length){
+    let best = null, bestGain = -1e9;
+    for(const st of pool){
+      if(plans.includes(st.plan)) continue;
+      let diff = 0;
+      plans.forEach(pl=>{ diff += planDiff(pl, st.plan); });
+      diff /= plans.length;
+      const gain = diff*1.6 + st.score*0.03;
+      if(gain > bestGain){ bestGain = gain; best = st; }
+    }
+    if(!best) break;
+    plans.push(best.plan);
+  }
+  return {plans, onsets};
+}
+
 function buildArrangement(melody, opts){
   const style = STYLE_DEFS[opts.style] || STYLE_DEFS.rnb;
   const key = opts.key;
   const bpm = opts.bpm;
+  useFlat = key.mode === 'major' ? [5,10,3,8,1,6].includes(key.root) : [2,7,0,5,10,3].includes(key.root);
 
   const lastBeat = melody.reduce((m,n)=>Math.max(m, n.start+n.dur), 0);
   let bars = Math.max(4, Math.ceil((lastBeat-0.001)/4));
@@ -1788,19 +1960,14 @@ function buildArrangement(melody, opts){
   if(style.forceMajor && bars < 8) bars = 8;
   const totalBeats = bars*4;
 
-  const list = (key.mode === 'minor' ? style.progs.minor : style.progs.major) || style.progs.major;
-  let bestIdx = 0, bestScore = -1e9;
-  list.forEach((prog, i)=>{
-    const plan = chordPlanFor(prog, bars, key, style);
-    const sc = melodyFit(melody, plan);
-    if(sc > bestScore){ bestScore = sc; bestIdx = i; }
-  });
+  const harm = inferHarmony(melody, bars, key, style);
+  const plans = harm.plans;
+  const progCount = plans.length;
+  let progIndex = 0;
+  if(opts.cycle) progIndex = (opts.progIndex + 1) % progCount;
+  else if(opts.keepProg) progIndex = Math.min(opts.progIndex, progCount - 1);
 
-  let progIndex = opts.cycle ? (opts.progIndex + 1) % list.length : bestIdx;
-  if(opts.keepProg) progIndex = Math.min(opts.progIndex, list.length-1);
-
-  const prog = list[progIndex];
-  const plan = chordPlanFor(prog, bars, key, style);
+  const plan = plans[progIndex];
 
   // 和弦：按节奏型铺开，声部就近连接
   const chords = [];
@@ -1816,6 +1983,44 @@ function buildArrangement(melody, opts){
         symbol,
         vel: i === 0 ? 0.78 : 0.6
       });
+    });
+  });
+
+  // 长音处换成一个持续和弦托住旋律，避免一直打切分
+  const longBars = new Set();
+  const barNotes = [];
+  melody.forEach(n=>{ const b=Math.floor(n.start/4 + 1e-6); (barNotes[b]=barNotes[b]||[]).push(n); });
+  for(let bar=0; bar<bars; bar++){
+    const ns = barNotes[bar] || [];
+    const ons = harm.onsets[bar] || [];
+    const long = ns.find(n=>n.dur >= 1.5);
+    if(!long || ons.length > 2) continue;
+    longBars.add(bar);
+    const c = plan[bar];
+    const kept = chords.filter(x=>x.bar !== bar);
+    const startIn = long.start - bar*4;
+    kept.push({bar, beat: long.start, dur: Math.max(1.2, Math.min(4-startIn, long.dur)),
+               notes: voiceChord(c.pc, c.quality, kept.length ? kept[kept.length-1].notes : null),
+               symbol: chordSymbol(c.pc, c.quality), vel: 0.62});
+    chords.length = 0; kept.sort((a,b)=>a.beat-b.beat).forEach(x=>chords.push(x));
+  }
+
+  // 跟随旋律：在旋律起音（反拍）处补一个和弦切点，并把前一个和弦截短
+  harm.onsets.forEach((ons, bar)=>{
+    let added = 0;
+    ons.slice().sort((a,b)=>a-b).forEach(off=>{
+      if(added >= 2) return;
+      const beat = bar*4 + off;
+      if(off - Math.floor(off) < 0.24) return;
+      const near = chords.find(c=>Math.abs(c.beat - beat) < 0.3);
+      if(near){ near.vel = Math.min(1, near.vel + 0.12); return; }
+      const c = plan[bar];
+      const same = chords.filter(x=>x.bar === bar);
+      const prev = same.length ? same[same.length-1] : null;
+      chords.push({bar, beat, dur: Math.min(1.2, 4-off), notes: prev ? prev.notes : voiceChord(c.pc, c.quality),
+                   symbol: prev ? prev.symbol : chordSymbol(c.pc, c.quality), vel: 0.48});
+      if(prev) prev.dur = Math.max(0.2, Math.min(prev.dur, beat - prev.beat));
+      added++;
     });
   });
 
@@ -1838,6 +2043,20 @@ function buildArrangement(melody, opts){
     });
   });
 
+  // 贝斯跟着旋律起音补根音（少量，避免糊）
+  harm.onsets.forEach((ons, bar)=>{
+    let added = 0;
+    const c = plan[bar];
+    ons.forEach(off=>{
+      if(added >= 2) return;
+      if(off - Math.floor(off) < 0.3) return;
+      const beat = bar*4 + off;
+      if(bass.some(b=>Math.abs(b.start - beat) < 0.35)) return;
+      bass.push({start: beat, dur: 0.5, midi: 36 + c.pc, vel: 0.7});
+      added++;
+    });
+  });
+
   // 鼓
   const drums = [];
   if(style.drums){
@@ -1855,6 +2074,19 @@ function buildArrangement(melody, opts){
         }
       });
     });
+    // 跟随旋律：旋律正拍落点补底鼓，让鼓点和哼唱咬合
+    harm.onsets.forEach((ons, bar)=>{
+      let added = 0;
+      ons.forEach(off=>{
+        if(added >= 1) return;
+        if(Math.abs(off - Math.round(off)) > 0.08) return;
+        const beat = bar*4 + off;
+        if(drums.some(d=>d.kind === 'kick' && Math.abs(d.beat - beat) < 0.3)) return;
+        drums.push({beat, kind:'kick', vel:0.72});
+        added++;
+      });
+    });
+
     // 人类化：轻微的音量/时值抖动，避免机械感（用固定种子保证每次编排一致）
     let seed = (1234 + bars*7 + progIndex*13 + key.root) >>> 0;
     const rnd = ()=>{ seed = (seed*1664525 + 1013904223) >>> 0; return seed/4294967296; };
@@ -1880,20 +2112,29 @@ function buildArrangement(melody, opts){
       }
       if(bars >= 8) drums.push({beat: (bars-2)*4 + 3.5, kind:'snare', vel:0.3});
     }
+    // 长音的段落把踩镲收一点，留出空间
+    if(longBars.size){
+      drums.forEach(d=>{
+        if(d.kind !== 'hat') return;
+        const b = Math.floor(d.beat/4 + 1e-6);
+        if(longBars.has(b)) d.vel *= 0.62;
+      });
+    }
     // 和弦/贝斯也做一点音量起伏
     chords.forEach(c=>{ c.vel = clamp(c.vel*(0.95 + rnd()*0.1), 0.15, 1); });
     bass.forEach(b=>{ b.vel = clamp(b.vel*(0.94 + rnd()*0.12), 0.15, 1); });
   }
 
+  chords.sort((a,b)=>a.beat-b.beat);
+  bass.sort((a,b)=>a.start-b.start);
   return {
     key, bpm, bars, totalBeats, style: opts.style,
     chords, bass, drums,
     melody: melody.map(n=>({...n})),
     plan: plan.map(c=>({pc:c.pc, quality:c.quality, symbol:chordSymbol(c.pc, c.quality)})),
     progIndex,
-    progCount: list.length,
-    progSymbols: prog.map(s=>chordSymbol(chordSpec(s[0], s[1], key.root, key.mode, style.forceMajor).pc,
-      chordSpec(s[0], s[1], key.root, key.mode, style.forceMajor).quality))
+    progCount,
+    progSymbols: plan.map(c=>chordSymbol(c.pc, c.quality))
   };
 }
 
@@ -2481,6 +2722,7 @@ function autoArrange(opts){
   if(!state.melody.length){ state.arr = null; renderAll(); return; }
   const key = state.keyOverride || state.key || detectKey(state.melody);
   state.key = key;
+  useFlat = key.mode === 'major' ? [5,10,3,8,1,6].includes(key.root) : [2,7,0,5,10,3].includes(key.root);
   const arr = buildArrangement(state.melody, {
     bpm: state.bpm,
     style: state.style,
