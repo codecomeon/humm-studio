@@ -1572,7 +1572,7 @@ async function analyzeFile(file){
     }
 
     state.melody = notes;
-    state.key = state.keyOverride || detectKey(notes);
+    state.key = autoDetectKey(notes);
     state.progIndex = 0;
     autoArrange({});
     if(notes.mono && notes.sr){
@@ -1840,7 +1840,7 @@ function finishRec(){
     return {midi:n.midi, start, dur:Math.max(0.08, Math.min(n.dur, 32-start))};
   });
   state.melody = foldOctaves(state.melody);
-  state.key = state.keyOverride ? state.keyOverride : detectKey(state.melody);
+  state.key = autoDetectKey(state.melody);
   state.bpm = micBpm;
   $('#bpmRange').value = String(state.bpm);
   $('#bpmVal').textContent = state.bpm;
@@ -1893,30 +1893,68 @@ function foldOctaves(melody){
 }
 
 function detectKey(melody){
+  if(!melody || !melody.length) return {root:0, mode:'major'};
   const hist = new Array(12).fill(0);
+  let total = 0;
   melody.forEach(n=>{
-    hist[pcOf(n.midi)] += clamp(n.dur, 0.2, 2);
+    const w = clamp(n.dur, 0.2, 2);
+    hist[pcOf(n.midi)] += w;
+    total += w;
   });
-  let best = {root:0, mode:'major', score:-1e9};
+  const last = melody[melody.length-1];
+  const first = melody[0];
+  let longest = melody[0];
+  melody.forEach(n=>{ if((n.dur||0) > (longest.dur||0)) longest = n; });
+  let best = {root:0, mode:'major', score:-1e9, cover:0};
   for(let root=0; root<12; root++){
-    for(const mode of ['major','minor']){
+    for(const mode of ['major', 'minor']){
       const prof = mode === 'major' ? KRUM_MAJ : KRUM_MIN;
       let corr = 0;
       for(let i=0;i<12;i++) corr += hist[(root+i)%12]*prof[i];
+      const corrN = corr/Math.max(1,total)/6.35;
       const steps = mode === 'major' ? MAJOR_STEPS : MINOR_STEPS;
       const scale = new Set(steps.map(x=>(root+x)%12));
-      let fit = 0, total = 0;
-      melody.forEach(n=>{ total += n.dur; if(scale.has(pcOf(n.midi))) fit += n.dur; });
-      const score = corr/Math.max(1, total) + (fit/Math.max(0.001,total))*2.4;
-      if(score > best.score) best = {root, mode, score};
+      let cover = 0, coverBase = 0;
+      melody.forEach(n=>{
+        if((n.dur||0) < 0.15) return;              // 颤音碎音不参与调性判断
+        const w = clamp(n.dur,0.2,2);
+        coverBase += w;
+        if(scale.has(pcOf(n.midi))) cover += w;
+      });
+      cover = cover / Math.max(0.001, coverBase);
+      let anchor = 0;
+      if(pcOf(last.midi) === root) anchor += 0.35;
+      if(pcOf(first.midi) === root) anchor += 0.15;
+      if(pcOf(longest.midi) === root) anchor += 0.15;
+      const hasM3 = hist[(root+4)%12] > 0, hasm3 = hist[(root+3)%12] > 0;
+      const third = mode === 'major'
+        ? (hasM3 ? 0.2 : 0) - (hasm3 ? 0.12 : 0)
+        : (hasm3 ? 0.2 : 0) - (hasM3 ? 0.12 : 0);
+      const score = cover*3.2 + corrN*0.9 + anchor + third;
+      if(score > best.score) best = {root, mode, score, cover};
     }
   }
-  return {root:best.root, mode:best.mode};
+  return {root:best.root, mode:best.mode, cover:best.cover};
 }
 
 /* =========================================================
    6. 编曲
    ========================================================= */
+function resetKeyAuto(){
+  if(state.keyOverride){
+    state.keyOverride = null;
+    const sel = $('#keySel'); if(sel) sel.value = 'auto';
+  }
+}
+function autoDetectKey(mel){
+  resetKeyAuto();
+  const k = detectKey(mel);
+  if(k.cover != null && k.cover < 0.86){
+    setTimeout(()=>toast('调性识别不太确定（' + Math.round(k.cover*100) + '% 音在调内）· 可在「调性」里手动选'), 800);
+  }
+  return {root:k.root, mode:k.mode};
+}
+
 function chordPlanFor(prog, bars, key, style){
   const plan = [];
   for(let b=0;b<bars;b++){
@@ -2026,15 +2064,25 @@ function barWeights(melody, bars){
 
 function scoreBarChord(w, sw, c){
   const tones = tonesOf(c);
-  let sc = c.base || 0, total = 0;
+  let inW = 0, outW = 0, strongIn = 0, strongOut = 0;
+  let topPc = -1, topW = 0;
   for(let pc=0; pc<12; pc++){
-    const wt = w[pc]; if(!wt) continue; total += wt;
-    const tw = tones[(pc - c.pc + 12) % 12];
-    sc += tw != null ? wt*tw : -wt*0.55;
-    if(sw[pc]) sc += sw[pc]*(tw != null ? 0.3 : -0.4);
+    const wt = w[pc] || 0, st = sw[pc] || 0;
+    if(wt > topW){ topW = wt; topPc = pc; }
+    if(!wt && !st) continue;
+    const has = tones[(pc - c.pc + 12) % 12] != null;
+    if(has){ inW += wt; strongIn += st; }
+    else { outW += wt; strongOut += st; }
   }
-  if(w[c.pc] > 0) sc += 0.35;
-  return total > 0 ? sc : sc - 0.15;   // 空小节倾向简洁
+  const total = inW + outW;
+  if(total <= 0) return (c.base || 0) - 0.15;
+  const cover = inW / total;
+  let sc = (c.base || 0) + cover*0.6 - (1 - cover)*1.6;
+  // 本小节听得最久的音托不住，直接扣分——跑调就是这么来的
+  if(topPc >= 0 && tones[(topPc - c.pc + 12) % 12] == null) sc -= 1.2;
+  sc += (strongIn / total)*0.5 - (strongOut / total)*0.7;
+  if(w[c.pc] > 0) sc += 0.2;
+  return sc;
 }
 
 function transScore(a, b){
@@ -2042,12 +2090,13 @@ function transScore(a, b){
   let common = 0;
   for(const k in ta) if(tb[k] != null) common++;
   const motion = (b.pc - a.pc + 12) % 12;
-  let sc = common*0.2;
-  if(motion === 5) sc += 0.55;
-  else if(motion === 7) sc += 0.4;
-  else if(motion === 2 || motion === 10) sc += 0.2;
+  let sc = common*0.15;
+  if(a.pc === b.pc) sc -= 0.9;                 // 同一和弦连着弹很“固定”
+  else if(motion === 5) sc += 0.45;            // 下行五度最顺
+  else if(motion === 7) sc += 0.35;
+  else if(motion === 2 || motion === 10) sc += 0.18;
   else if(motion === 6) sc -= 0.45;
-  if(a.pc === b.pc) sc -= 0.5;
+  else if(motion === 1 || motion === 11) sc -= 0.25;
   return sc;
 }
 
@@ -2094,7 +2143,7 @@ function inferHarmony(melody, bars, key, style){
     return d/a.length;
   };
   const pool = beam.slice(0, 48).filter((st,i,arr)=>arr.findIndex(x=>x.plan.map(p=>p.pc+':'+p.quality).join('|')===st.plan.map(p=>p.pc+':'+p.quality).join('|')) === i);
-  const plans = [];
+  let plans = [];
   if(pool.length){ plans.push(pool[0].plan); }
   while(plans.length < 4 && pool.length > plans.length){
     let best = null, bestGain = -1e9;
