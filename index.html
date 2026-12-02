@@ -766,71 +766,111 @@ function createSynth(ctx, out){
     const src = ctx.createBufferSource();
     src.buffer = getNoise();
     src.loop = true;
-    src.start(t);
-    src.stop(t+dur);
+    const st = Math.max(0, t);
+    src.start(st);
+    src.stop(st+dur);
     return src;
   }
-  function ksBuffer(midi){
-    if(ksCache.has(midi)) return ksCache.get(midi);
+  function ksBuffer(midi, seed){
+    const key = midi*16 + (seed|0);
+    if(ksCache.has(key)) return ksCache.get(key);
     const sr = ctx.sampleRate, f = mtof(midi);
     const N = Math.max(2, Math.round(sr/f));
-    const len = Math.floor(sr*2.0);
+    const len = Math.floor(sr*2.6);
     const buf = ctx.createBuffer(1, len, sr);
     const d = buf.getChannelData(0);
-    for(let i=0;i<N;i++) d[i] = (Math.random()*2-1)*0.7;
-    const damp = 0.9965;
+    let st = (seed*2654435761 + midi*97 + 1) >>> 0;
+    const rnd = ()=>{ st = (st*1664525 + 1013904223) >>> 0; return st/4294967296*2-1; };
+    // 拨片位置越靠近琴桥，泛音越亮；0.13 处比较像木吉他
+    const pick = Math.max(1, Math.round(N*0.13));
+    for(let i=0;i<N;i++) d[i] = rnd()*0.8;
+    // 拨片位置的梳状削波：模拟“拨弦点”的陷波
+    for(let i=N-1;i>=pick;i--) d[i] -= d[i-pick]*0.6;
+    let x1 = 0, x2 = 0;
     for(let i=N;i<len;i++){
-      d[i] = (d[i-N] + d[i-N-1]) * 0.5 * damp;
+      // 一阶低通做弦的阻尼，高音衰减更快（注意别用负下标，否则整条弦变 NaN）
+      const prev = i-N-1 >= 0 ? d[i-N-1] : 0;
+      const v = (d[i-N] + prev) * 0.5;
+      x1 = x1*0.35 + v*0.65;
+      x2 = x2*0.2 + x1*0.8;
+      d[i] = x2;
     }
-    // 轻微消掉低频漂移
-    let prev = 0;
-    for(let i=0;i<len;i++){ const v = d[i] - prev*0.995; prev = d[i]; d[i] = v; }
-    ksCache.set(midi, buf);
+    // 去掉起始的直流漂移，再归一化
+    let peak = 0;
+    for(let i=0;i<len;i++) peak = Math.max(peak, Math.abs(d[i]));
+    const g = peak > 0.001 ? 0.9/peak : 1;
+    for(let i=0;i<len;i++) d[i] *= g;
+    ksCache.set(key, buf);
     return buf;
   }
 
   /* ---- 键盘类音色 ---- */
+  // 钢琴：加法合成。分音按真实琴弦的“非谐性”拉伸，低音两根弦轻微失谐，
+  // 力度越大高次分音越多、音头越亮，再叠击槌噪声和琴体共振。
   function piano(midi, t, dur, vel){
     const f = mtof(midi);
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(Math.min(9000, f*11), t);
-    lp.frequency.exponentialRampToValueAtTime(Math.min(4200, f*5), t+dur+0.4);
-    lp.Q.value = 0.4;
-    lp.connect(out);
+    const sr = ctx.sampleRate;
+    const velN = clamp(vel, 0.05, 1);
+    const bus = ctx.createGain(); bus.gain.value = 1;
+    const body = ctx.createBiquadFilter(); body.type = 'peaking';
+    body.frequency.value = 190; body.Q.value = 0.8; body.gain.value = 3.2;
+    const air = ctx.createBiquadFilter(); air.type = 'lowpass';
+    const open = 1300 + velN*3800;
+    air.frequency.setValueAtTime(Math.min(12500, open + f*5.5), t);
+    air.frequency.exponentialRampToValueAtTime(Math.max(900, open*0.5 + f*2), t + dur + 0.9);
+    air.Q.value = 0.45;
+    bus.connect(body); body.connect(air); air.connect(out);
 
-    const partials = [[1,0.9],[2,0.34],[3,0.15],[4,0.075],[5,0.035],[6,0.018]];
-    partials.forEach(([h,a])=>{
-      const o = ctx.createOscillator();
-      o.type = h < 2 ? 'triangle' : 'sine';
-      o.frequency.value = f*h;
-      o.detune.value = (Math.random()-0.5)*5;
-      const g = ctx.createGain();
-      const peak = Math.max(0.0004, a*vel*0.3);
-      const dec = Math.max(0.22, (dur+0.55)/(0.55+h*0.32));
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(peak, t+0.006);
-      g.gain.exponentialRampToValueAtTime(0.0001, t+dec+0.1);
-      o.connect(g); g.connect(lp);
-      o.start(t); o.stop(t+dec+0.18);
-    });
-
-    // 击弦噪声
-    const n = noiseSrc(t, 0.03);
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass'; bp.frequency.value = Math.min(6000, f*7); bp.Q.value = 1.2;
+    const maxH = midi<40 ? 14 : midi<52 ? 12 : midi<64 ? 9 : midi<76 ? 6 : 4;
+    const B = 0.00016 + Math.max(0, 84-midi)*0.000012;   // 低音的非谐性更明显
+    for(let h=1; h<=maxH; h++){
+      const fh = f*h*Math.sqrt(1 + B*h*h);
+      if(fh > sr*0.45) break;
+      let a = Math.pow(h, -(1.15 + (1-velN)*0.65));
+      if(h === 2) a *= 0.55;          // 真钢琴二次分音偏弱
+      if(h === 3) a *= 0.78;
+      a *= 0.9 + 0.15*Math.sin(h*1.7 + midi*0.3);
+      const peak = Math.max(0.0004, a*velN*0.26);
+      const baseDec = Math.max(0.4, (dur*0.7 + 0.95)/(1 + h*0.5));
+      const dets = (h <= 3 && velN > 0.32) ? [-1.7, 2.0] : [0];
+      dets.forEach((det, k)=>{
+        const o = ctx.createOscillator(); o.type = 'sine';
+        o.frequency.setValueAtTime(fh, t);
+        o.detune.setValueAtTime(det + 7, t);        // 音头略高，像琴槌把弦“压”了一下
+        o.detune.linearRampToValueAtTime(det, t + 0.09);
+        const g = ctx.createGain();
+        const amp = peak*(k ? 0.62 : 1);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(amp, t + 0.006);
+        g.gain.exponentialRampToValueAtTime(Math.max(0.00006, amp*0.45), t + 0.10);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + baseDec);
+        o.connect(g); g.connect(bus);
+        o.start(t); o.stop(t + baseDec + 0.05);
+      });
+    }
+    // 击槌噪声：音头那一下“嚓”
+    const n = noiseSrc(t, 0.05);
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass';
+    bp.frequency.value = Math.min(7500, 900 + f*6.5); bp.Q.value = 0.9;
     const ng = ctx.createGain();
-    ng.gain.setValueAtTime(vel*0.05, t);
-    ng.gain.exponentialRampToValueAtTime(0.0001, t+0.03);
-    n.connect(bp); bp.connect(ng); ng.connect(out);
+    ng.gain.setValueAtTime(velN*0.06, t);
+    ng.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
+    n.connect(bp); bp.connect(ng); ng.connect(bus);
+    // 放键后的制音器收尾
+    const off = t + Math.max(0.08, dur);
+    bus.gain.setValueAtTime(1, off);
+    bus.gain.exponentialRampToValueAtTime(0.0001, off + 0.35);
   }
 
   function rhodes(midi, t, dur, vel){
     const f = mtof(midi);
+    const velN = clamp(vel, 0.05, 1);
     const car = ctx.createOscillator(); car.type='sine'; car.frequency.value = f;
+    const car2 = ctx.createOscillator(); car2.type='sine'; car2.frequency.value = f;
+    car2.detune.value = 7;
     const mod = ctx.createOscillator(); mod.type='sine'; mod.frequency.value = f*2.005;
     const mg = ctx.createGain();
-    mg.gain.setValueAtTime(f*3.4*vel, t);
+    mg.gain.setValueAtTime(f*3.4*velN, t);
     mg.gain.exponentialRampToValueAtTime(Math.max(1, f*0.1), t+Math.min(0.9, dur+0.25));
     mod.connect(mg); mg.connect(car.frequency);
 
@@ -841,27 +881,63 @@ function createSynth(ctx, out){
 
     const amp = ctx.createGain();
     amp.gain.setValueAtTime(0.0001, t);
-    amp.gain.exponentialRampToValueAtTime(Math.max(0.0004, vel*0.3), t+0.012);
+    amp.gain.exponentialRampToValueAtTime(Math.max(0.0004, velN*0.3), t+0.012);
     amp.gain.exponentialRampToValueAtTime(0.0001, t+dur+0.55);
 
-    const lp = ctx.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value = 4200;
-    car.connect(amp); amp.connect(trem); trem.connect(lp); lp.connect(out);
-    car.start(t); mod.start(t); lfo.start(t);
-    car.stop(t+dur+0.6); mod.stop(t+dur+0.6); lfo.stop(t+dur+0.6);
+    const lp = ctx.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value = 4800;
+    const g2 = ctx.createGain(); g2.gain.value = 0.35;
+    car.connect(amp); car2.connect(g2); g2.connect(amp);
+    amp.connect(trem); trem.connect(lp); lp.connect(out);
+    car.start(t); car2.start(t); mod.start(t); lfo.start(t);
+    car.stop(t+dur+0.6); car2.stop(t+dur+0.6); mod.stop(t+dur+0.6); lfo.stop(t+dur+0.6);
+
+    // 音叉的“叮”：电钢特有的高频瞬态
+    const ping = ctx.createOscillator(); ping.type = 'sine';
+    ping.frequency.setValueAtTime(f*6.1, t);
+    ping.frequency.exponentialRampToValueAtTime(f*5.1, t+0.22);
+    const pg = ctx.createGain();
+    pg.gain.setValueAtTime(Math.max(0.0004, velN*0.05), t);
+    pg.gain.exponentialRampToValueAtTime(0.0001, t+0.2);
+    ping.connect(pg); pg.connect(out); ping.start(t); ping.stop(t+0.22);
   }
 
+  // 吉他：Karplus-Strong 双轨（左右各一根“弦”），加琴体共振、拨片噪声和扫弦先后
   function guitar(midi, t, dur, vel){
-    const src = ctx.createBufferSource(); src.buffer = ksBuffer(midi);
-    const lp = ctx.createBiquadFilter(); lp.type='lowpass';
-    lp.frequency.value = Math.min(7200, mtof(midi)*7); lp.Q.value = 0.9;
-    const hp = ctx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value = 90;
-    const g = ctx.createGain();
-    const end = Math.min(2.0, dur+0.6);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(vel*0.5, t+0.005);
-    g.gain.exponentialRampToValueAtTime(0.0001, t+end);
-    src.connect(hp); hp.connect(lp); lp.connect(g); g.connect(out);
-    src.start(t); src.stop(t+end+0.05);
+    const f = mtof(midi);
+    const velN = clamp(vel, 0.05, 1);
+    const end = Math.min(2.6, dur + 0.85);
+    const body = ctx.createBiquadFilter(); body.type = 'peaking';
+    body.frequency.value = 190; body.Q.value = 1.1; body.gain.value = 4.5;
+    const body2 = ctx.createBiquadFilter(); body2.type = 'peaking';
+    body2.frequency.value = 2600; body2.Q.value = 0.9; body2.gain.value = 2.2;
+    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.min(9000, 2400 + f*4.5), t);
+    lp.frequency.exponentialRampToValueAtTime(Math.max(1200, 900 + f*2.2), t+end);
+    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 70;
+    body.connect(body2); body2.connect(lp); lp.connect(hp); hp.connect(out);
+
+    const scatter = ((midi*37)%6) * 0.0045;
+    [-1, 1].forEach((side, i)=>{
+      const src = ctx.createBufferSource();
+      src.buffer = ksBuffer(midi, i === 0 ? 1 : 2);
+      src.playbackRate.value = 1 + (i ? 0.0018 : -0.0014);
+      const g = ctx.createGain();
+      const g0 = t + scatter + i*0.012;
+      g.gain.setValueAtTime(0.0001, g0);
+      g.gain.linearRampToValueAtTime(velN*(i ? 0.72 : 1.02), g0 + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, g0 + end);
+      const pan = ctx.createStereoPanner(); pan.pan.value = i ? 0.3 : -0.24;
+      src.connect(g); g.connect(pan); pan.connect(body);
+      src.start(g0); src.stop(g0 + end + 0.05);
+    });
+    // 拨片噪声
+    const n = noiseSrc(t + scatter, 0.03);
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass';
+    bp.frequency.value = Math.min(9000, 1800 + f*3); bp.Q.value = 1.4;
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(velN*0.11, t + scatter);
+    ng.gain.exponentialRampToValueAtTime(0.0001, t + scatter + 0.025);
+    n.connect(bp); bp.connect(ng); ng.connect(body);
   }
 
   function pad(midi, t, dur, vel){
@@ -1010,16 +1086,17 @@ function createSynth(ctx, out){
   const notes = {piano, rhodes, guitar, pad, strings, marimba};
   s.note = (kind, midi, t, dur, vel)=>{
     const fn = notes[kind] || piano;
-    fn(midi, t, Math.max(0.06, dur), vel==null?0.8:vel);
+    fn(midi, Math.max(0, t), Math.max(0.06, dur), vel==null?0.8:vel);
   };
-  s.bassNote = (midi,t,dur,vel)=>bass(midi,t,dur,vel==null?0.9:vel);
-  s.vocalNote = (midi,t,dur,vel)=>vocal(midi,t,dur,vel==null?0.9:vel);
+  s.bassNote = (midi,t,dur,vel)=>bass(midi, Math.max(0,t), dur, vel==null?0.9:vel);
+  s.vocalNote = (midi,t,dur,vel)=>vocal(midi, Math.max(0,t), dur, vel==null?0.9:vel);
   s.drum = (kind,t,vel)=>{
-    if(kind==='kick') kick(t,vel);
-    else if(kind==='snare') snare(t,vel);
-    else if(kind==='hat') hat(t,vel,false);
-    else if(kind==='ohat') hat(t,vel,true);
-    else if(kind==='click') click(t,vel);
+    const tt = Math.max(0, t);
+    if(kind==='kick') kick(tt,vel);
+    else if(kind==='snare') snare(tt,vel);
+    else if(kind==='hat') hat(tt,vel,false);
+    else if(kind==='ohat') hat(tt,vel,true);
+    else if(kind==='click') click(tt,vel);
   };
   return s;
 }
@@ -3454,7 +3531,7 @@ function init(){
 }
 
   // 调试钩子：便于自动化测试
-  window.__HUMM = {state, audio, transport, detectTempoFromNotes, get rollHits(){return rollHits;}, get rollGeom(){return rollGeom;}, buildArrangement, autoArrange, startPlayback, stopPlayback, exportWav, exportMidi, startRec, stopRec, analyzeFile, extractNotesFromAudio, setMode, detectKey, DEMO, quantizeMelody, foldOctaves, detectPitch, PitchTracker, mixDownMono, commitMelodyEdit, scheduleVoiceRender, renderVoiceProcessed, tagVoiceSources, setVoice, drawRoll};
+  window.__HUMM = {state, audio, transport, detectTempoFromNotes, makeMaster, createSynth, buildEvents, fireEvent, applyVolume, get rollHits(){return rollHits;}, get rollGeom(){return rollGeom;}, buildArrangement, autoArrange, startPlayback, stopPlayback, exportWav, exportMidi, startRec, stopRec, analyzeFile, extractNotesFromAudio, setMode, detectKey, DEMO, quantizeMelody, foldOctaves, detectPitch, PitchTracker, mixDownMono, commitMelodyEdit, scheduleVoiceRender, renderVoiceProcessed, tagVoiceSources, setVoice, drawRoll};
 
 if(document.readyState === 'loading'){
   document.addEventListener('DOMContentLoaded', init);
