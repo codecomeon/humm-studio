@@ -151,6 +151,9 @@ main{display:grid;grid-template-columns:326px minmax(0,1fr) 342px;gap:12px;min-h
 .field label b{color:var(--amber);font-family:var(--mono);font-size:11.5px;font-weight:500}
 .row.field{display:flex;justify-content:space-between;align-items:center;gap:10px}
 .row.field label{margin:0}
+.mini-check{display:flex;align-items:center;gap:7px;margin-top:7px;font-size:11px;color:var(--dim);cursor:pointer;letter-spacing:.02em}
+.mini-check input{accent-color:var(--amber);width:13px;height:13px;margin:0}
+.mini-check span{line-height:1.35}
 input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:22px;background:transparent;cursor:pointer}
 input[type=range]::-webkit-slider-runnable-track{height:3px;border-radius:99px;background:linear-gradient(90deg,var(--amber),rgba(255,255,255,.12))}
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;height:13px;border-radius:50%;background:#fff;margin-top:-5px;box-shadow:0 0 0 4px rgba(255,180,92,.18),0 2px 6px #000}
@@ -348,6 +351,7 @@ footer #fileHint.warn{color:#ffb08a}
       <div class="field">
         <label>速度 <b id="bpmVal">96</b> BPM</label>
         <input id="bpmRange" type="range" min="60" max="160" step="1" value="96">
+        <label class="mini-check"><input type="checkbox" id="followTempo" checked><span>跟随哼唱速度（自动识别 BPM）</span></label>
       </div>
       <div class="row field">
         <label>节奏量化</label>
@@ -1024,7 +1028,7 @@ function createSynth(ctx, out){
    4. 状态与音频上下文
    ========================================================= */
 const state = {
-  mode:'mic', bpm:96, grid:0.5,
+  mode:'mic', bpm:96, grid:0.5, followTempo:true,
   melody:[], arr:null, key:null,
   style:'rnb', inst:null,
   bassOn:true, drumsOn:true, vocalOn:true, loop:true,
@@ -1179,6 +1183,61 @@ function mixDownMono(buf, maxSec){
 }
 
 // 异步分块跑 YIN，边算边回报进度；返回按拍对齐、折叠过八度的旋律
+// 从旋律的起音间隔里估速度：对起音脉冲做自相关，取一个贴近 70–140 的周期
+function detectTempoFromNotes(notes){
+  if(!notes || notes.length < 4) return 0;
+  const starts = notes.map(n=>n.start);
+  const t0 = Math.min.apply(null, starts);
+  const endT = Math.max.apply(null, notes.map(n=>n.start + (n.dur || 0.25)));
+  const span = endT - t0;
+  if(span < 1.2) return 0;
+  const sr = 200;
+  const N = Math.ceil(span*sr) + 2;
+  const imp = new Float32Array(N);
+  starts.forEach(t=>{
+    const i = Math.round((t - t0)*sr);
+    if(i >= 0 && i < N) imp[i] += 1;
+  });
+  const sm = new Float32Array(N);
+  const w = Math.max(1, Math.round(0.045*sr));
+  for(let i=0;i<N;i++){
+    let v = imp[i];
+    for(let j=1;j<=w;j++) v += 0.55*((imp[i-j]||0) + (imp[i+j]||0));
+    sm[i] = v;
+  }
+  const lo = Math.max(2, Math.round(sr*60/180));
+  const hi = Math.round(sr*60/50);
+  let bestLag = 0, bestSc = 0;
+  const scores = new Map();
+  for(let lag=lo; lag<=hi; lag++){
+    let s = 0, c = 0;
+    for(let i=0;i+lag<N;i++){ s += sm[i]*sm[i+lag]; c += sm[i]; }
+    if(c <= 0) continue;
+    const bpm = 60*sr/lag;
+    const prior = Math.exp(-0.5*Math.pow(Math.log(bpm/100)/0.5, 2));
+    const sc = (s/c)*prior;
+    scores.set(lag, sc);
+    if(sc > bestSc){ bestSc = sc; bestLag = lag; }
+  }
+  if(!bestLag) return 0;
+  const fine = lag => {
+    let sc = 0;
+    for(const d of [-1,0,1]) sc = Math.max(sc, scores.get(lag+d) || 0);
+    return sc;
+  };
+  let lag2 = bestLag;
+  for(const cand of [bestLag/2, bestLag*2]){
+    if(cand < lo || cand > hi) continue;
+    const r = Math.round(cand);
+    if(fine(r) > bestSc*0.62){
+      const bpmNew = 60*sr/r, bpmOld = 60*sr/bestLag;
+      if(Math.abs(Math.log(bpmNew/100)) < Math.abs(Math.log(bpmOld/100))){ lag2 = r; break; }
+    }
+  }
+  const bpm = 60*sr/lag2;
+  return bpm >= 55 && bpm <= 185 ? bpm : 0;
+}
+
 async function extractNotesFromAudio(buf, onProgress){
   const sr = buf.sampleRate;
   const mono = mixDownMono(buf, 60);
@@ -1247,7 +1306,13 @@ async function extractNotesFromAudio(buf, onProgress){
   if(!raw.length) return [];
 
   const t0 = Math.min.apply(null, raw.map(n=>n.start));
-  const spb = 60/state.bpm;
+  // 先估速度，再换算拍子：这样哼快哼慢都落在自己的节奏上
+  let bpm = state.bpm;
+  if(state.followTempo){
+    const det = detectTempoFromNotes(raw.map(n=>({start:n.start-t0, dur:n.dur})));
+    if(det) bpm = clamp(Math.round(det), 60, 160);
+  }
+  const spb = 60/bpm;
   let notes = raw
     .map(n=>({midi:n.midi, start:Math.max(0, (n.start-t0)/spb), dur:n.dur/spb}))
     .filter(n=>n.start < 32)
@@ -1262,7 +1327,7 @@ async function extractNotesFromAudio(buf, onProgress){
     return {midi:n.midi, start, dur:Math.max(0.08, Math.min(n.dur, 32-start))};
   });
   const folded = foldOctaves(notes);
-  folded.t0 = t0; folded.sr = sr; folded.mono = mono;
+  folded.t0 = t0; folded.sr = sr; folded.mono = mono; folded.detectedBpm = bpm;
   return folded;
 }
 
@@ -1423,6 +1488,11 @@ async function analyzeFile(file){
       $('#recHint').textContent = '正在识别旋律…';
     });
     if(notes.length < 2) throw new Error('没听出稳定旋律，换一段人声更清楚的哼唱试试');
+    if(state.followTempo && notes.detectedBpm){
+      state.bpm = notes.detectedBpm;
+      $('#bpmRange').value = String(state.bpm);
+      $('#bpmVal').textContent = state.bpm;
+    }
 
     state.melody = notes;
     state.key = state.keyOverride || detectKey(notes);
@@ -1438,7 +1508,8 @@ async function analyzeFile(file){
     $('#recHint').textContent = '已提取 ' + notes.length + ' 个音 · 可调速度再试';
     setStatus('idle', '待机');
     toast('识别到 ' + notes.length + ' 个音 · ' + pcName(state.key.root) +
-      (state.key.mode === 'major' ? ' 大调' : ' 小调'));
+      (state.key.mode === 'major' ? ' 大调' : ' 小调') +
+      (state.followTempo ? ' · ' + state.bpm + ' BPM' : ''));
     setTimeout(()=>{ if(!transport.playing) startPlayback(); }, 240);
   }catch(err){
     console.error(err);
@@ -1533,6 +1604,7 @@ async function startRec(){
   rec.frame = 0;
   rec.rms = 0;
   rec.cancelPlay = false;
+  rec.lastVoice = ctx.currentTime;
   rec.t0 = ctx.currentTime + 0.08;
   rec.start = rec.t0 + 4*spb;
 
@@ -1565,7 +1637,8 @@ async function startRec(){
   $('#recBtnText').textContent = '停止';
   $('#recHint').textContent = '先听四拍预备…';
 
-  rec.timer = setTimeout(()=>{ if(state.recording) finishRec(); }, (4 + bars*4 + 0.6)*spb*1000);
+  // 最长给到 8 小节 + 8 秒的余量；真正停下来的时机交给“久未听到声音”判断
+  rec.timer = setTimeout(()=>{ if(state.recording) finishRec(); }, ((4 + bars*4 + 0.6)*spb + 8)*1000);
   tickRec();
 }
 
@@ -1592,7 +1665,13 @@ function tickRec(){
         mic.analyser.getFloatTimeDomainData(mic.buf);
         const r = detectPitch(mic.buf, ctx.sampleRate);
         rec.rms = r.rms;
+        if(r.freq) rec.lastVoice = now;
         rec.tracker.feed(now, r.freq);
+      }
+      // 唱完停下来了就自动收：至少录过 2 拍、且连续 3 秒没有音高
+      if(now - rec.start > 2*rec.spb && now - rec.lastVoice > 3.0){
+        finishRec();
+        return;
       }
       const beat = (now - rec.start)/rec.spb;
       $('#recTime').textContent = Math.max(0, beat/4).toFixed(1) + ' 小节';
@@ -1647,7 +1726,15 @@ function finishRec(){
   });
   rec.keys.clear();
 
-  const spb = rec.spb || 60/state.bpm;
+  // 跟着哼唱速度：用相对录音起点的起音间隔估 BPM
+  let micBpm = state.bpm;
+  if(state.followTempo){
+    const rel = raw.map(n=>({start:Math.max(0, n.start - rec.start), dur:Math.max(0.05, n.end - n.start)}));
+    const det = detectTempoFromNotes(rel);
+    if(det) micBpm = clamp(Math.round(det), 60, 160);
+  }
+  rec.bpm = micBpm;          // 原声按这个速度对齐，避免播放时被二次变速
+  const spb = 60/micBpm;
   let notes = raw.map(n=>{
     const start = (n.start - rec.start)/spb;
     const end = (n.end - rec.start)/spb;
@@ -1677,7 +1764,7 @@ function finishRec(){
   });
   state.melody = foldOctaves(state.melody);
   state.key = state.keyOverride ? state.keyOverride : detectKey(state.melody);
-  state.bpm = rec.bpm;
+  state.bpm = micBpm;
   $('#bpmRange').value = String(state.bpm);
   $('#bpmVal').textContent = state.bpm;
   state.progIndex = 0;
@@ -2074,15 +2161,28 @@ function buildArrangement(melody, opts){
         }
       });
     });
-    // 跟随旋律：旋律正拍落点补底鼓，让鼓点和哼唱咬合
+    // 跟随旋律：底鼓落在旋律的重音上，踩镲密度跟着旋律的细分走
+    const onsets16 = [];
+    harm.onsets.forEach((ons, bar)=>{
+      ons.forEach(off=>{ onsets16.push(bar*4 + off); });
+    });
+    const sixteenths = onsets16.filter(b=>Math.abs(b*4 - Math.round(b*4)) < 0.12);
+    const offEighths = onsets16.filter(b=>Math.abs(b*2 - Math.round(b*2)) > 0.2 && Math.abs(b*4 - Math.round(b*4)) < 0.12);
+    if(offEighths.length >= 3){
+      offEighths.forEach(beat=>{
+        if(drums.some(d=>d.kind === 'hat' && Math.abs(d.beat - beat) < 0.12)) return;
+        drums.push({beat, kind:'hat', vel: 0.42});
+      });
+    }
     harm.onsets.forEach((ons, bar)=>{
       let added = 0;
       ons.forEach(off=>{
-        if(added >= 1) return;
-        if(Math.abs(off - Math.round(off)) > 0.08) return;
+        if(added >= 2) return;
         const beat = bar*4 + off;
+        if(Math.abs(off*4 - Math.round(off*4)) > 0.12) return;
         if(drums.some(d=>d.kind === 'kick' && Math.abs(d.beat - beat) < 0.3)) return;
-        drums.push({beat, kind:'kick', vel:0.72});
+        const strong = Math.abs(off - Math.round(off)) < 0.08;
+        drums.push({beat, kind:'kick', vel: strong ? 0.74 : 0.58});
         added++;
       });
     });
@@ -2744,6 +2844,7 @@ function renderAll(){
   $('#bpmLabel').textContent = state.bpm;
   $('#bpmVal').textContent = state.bpm;
   $('#bpmRange').value = String(state.bpm);
+  const ft = $('#followTempo'); if(ft) ft.checked = !!state.followTempo;
   $('#barsLabel').textContent = state.arr ? (state.arr.bars + ' 小节') : '—';
   $('#emptyState').style.opacity = state.melody.length ? '0' : '1';
 
@@ -3088,8 +3189,13 @@ function bindEvents(){
 
   $('#bpmRange').addEventListener('input', e=>{
     state.bpm = parseInt(e.target.value, 10);
+    state.followTempo = false;
     $('#bpmVal').textContent = state.bpm;
     $('#bpmLabel').textContent = state.bpm;
+  });
+  $('#followTempo').addEventListener('change', e=>{
+    state.followTempo = e.target.checked;
+    if(state.followTempo) toast('下次哼唱会自动识别你的速度（也可以用手动 BPM 覆盖）');
   });
   $('#bpmRange').addEventListener('change', ()=>{
     if(state.melody.length) autoArrange({keepProg:true});
@@ -3348,7 +3454,7 @@ function init(){
 }
 
   // 调试钩子：便于自动化测试
-  window.__HUMM = {state, audio, transport, get rollHits(){return rollHits;}, get rollGeom(){return rollGeom;}, buildArrangement, autoArrange, startPlayback, stopPlayback, exportWav, exportMidi, startRec, stopRec, analyzeFile, extractNotesFromAudio, setMode, detectKey, DEMO, quantizeMelody, foldOctaves, detectPitch, PitchTracker, mixDownMono, commitMelodyEdit, scheduleVoiceRender, renderVoiceProcessed, tagVoiceSources, setVoice, drawRoll};
+  window.__HUMM = {state, audio, transport, detectTempoFromNotes, get rollHits(){return rollHits;}, get rollGeom(){return rollGeom;}, buildArrangement, autoArrange, startPlayback, stopPlayback, exportWav, exportMidi, startRec, stopRec, analyzeFile, extractNotesFromAudio, setMode, detectKey, DEMO, quantizeMelody, foldOctaves, detectPitch, PitchTracker, mixDownMono, commitMelodyEdit, scheduleVoiceRender, renderVoiceProcessed, tagVoiceSources, setVoice, drawRoll};
 
 if(document.readyState === 'loading'){
   document.addEventListener('DOMContentLoaded', init);
